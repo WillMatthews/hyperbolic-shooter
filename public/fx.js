@@ -7,7 +7,7 @@
 // vector, is exactly a tangent step in all three models: the offset point is
 // C(w)·q + S(w)·(s, 0).
 
-import { mul } from './geom.js';
+import { mul, mulInto } from './geom.js';
 import { gl, program, main, R } from './render.js';
 import { getWorld } from './world.js';
 
@@ -79,51 +79,69 @@ class Batch {
 }
 const glowB = new Batch(), smokeB = new Batch();
 
-const step = (sp, q, s, w) => {
+// Per-frame geometry is built in scratch (q per point, two rotating sets of
+// edge points): Batch.v copies each vertex, so nothing here is kept.
+function step(o, sp, q, s0, s1, s2, w) {
   const c = sp.C(w), k = sp.S(w);
-  return [q[0] * c + s[0] * k, q[1] * c + s[1] * k, q[2] * c + s[2] * k, q[3] * c];
-};
-const unit = (v) => { const n = Math.hypot(v[0], v[1], v[2]); return n > 1e-12 ? [v[0] / n, v[1] / n, v[2] / n] : null; };
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  o[0] = q[0] * c + s0 * k; o[1] = q[1] * c + s1 * k; o[2] = q[2] * c + s2 * k; o[3] = q[3] * c;
+  return o;
+}
 
 // Thin lines stay at least ~MIN_ANG wide on screen, like Quake's line beams.
 // (capped: far off in hyperbolic space the needed width grows like e^d).
-const MIN_ANG = 0.0025;
-const widen = (sp, q, w) => Math.max(w, Math.min(0.5, MIN_ANG * Math.abs(sp.S(sp.dist(q, [0, 0, 0, 1])))));
+const MIN_ANG = 0.0025, O4 = [0, 0, 0, 1];
+const widen = (sp, q, w) => Math.max(w, Math.min(0.5, MIN_ANG * Math.abs(sp.S(sp.dist(q, O4)))));
 
-// Soft ribbon through world points pts: bright along the middle, transparent
-// at the edges. w: half-width (curvature units); col [r,g,b]; alpha(i) per point.
-function ribbon(B, sp, pts, w, col, alpha) {
-  const V = R.V, q = pts.map((p) => sp.apply(V, p)), n = q.length;
-  let prev = null;
+const qBuf = [];
+const L = [[0, 0, 0, 0], [0, 0, 0, 0]], Rr = [[0, 0, 0, 0], [0, 0, 0, 0]];
+
+// Soft ribbon through world points pts (the first n): bright along the middle,
+// transparent at the edges. w: half-width (curvature units); col [r,g,b];
+// alpha a number, or alpha(i) per point.
+function ribbon(B, sp, pts, w, col, alpha, n = pts.length) {
+  const V = R.V;
+  while (qBuf.length < n) qBuf.push([0, 0, 0, 0]);
+  for (let i = 0; i < n; i++) sp.applyInto(qBuf[i], V, pts[i]);
+  const q = qBuf;
+  let prev = -1, pAl = 0, pm = null;
   for (let i = 0; i < n; i++) {
-    const a = q[Math.max(0, i - 1)], b = q[Math.min(n - 1, i + 1)];
-    const s = unit(cross(q[i], [b[0] - a[0], b[1] - a[1], b[2] - a[2]]));
-    if (!s) { prev = null; continue; }
-    const ww = widen(sp, q[i], w), al = typeof alpha === 'function' ? alpha(i) : alpha;
-    const cur = { m: q[i], l: step(sp, q[i], s, ww), r: step(sp, q[i], s.map((x) => -x), ww), al };
-    if (prev) {
-      B.tri(prev.l, 0, prev.m, prev.al, cur.m, cur.al, col);
-      B.tri(prev.l, 0, cur.m, cur.al, cur.l, 0, col);
-      B.tri(prev.m, prev.al, prev.r, 0, cur.r, 0, col);
-      B.tri(prev.m, prev.al, cur.r, 0, cur.m, cur.al, col);
+    const a = q[Math.max(0, i - 1)], b = q[Math.min(n - 1, i + 1)], m = q[i];
+    // s = unit(m × (b − a))
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    let s0 = m[1] * dz - m[2] * dy, s1 = m[2] * dx - m[0] * dz, s2 = m[0] * dy - m[1] * dx;
+    const sn = Math.sqrt(s0 * s0 + s1 * s1 + s2 * s2);
+    if (!(sn > 1e-12)) { prev = -1; continue; }
+    s0 /= sn; s1 /= sn; s2 /= sn;
+    const ww = widen(sp, m, w), al = typeof alpha === 'function' ? alpha(i) : alpha;
+    const k = i & 1, l = step(L[k], sp, m, s0, s1, s2, ww), r = step(Rr[k], sp, m, -s0, -s1, -s2, ww);
+    if (prev >= 0) {
+      const pl = L[k ^ 1], pr = Rr[k ^ 1];
+      B.tri(pl, 0, pm, pAl, m, al, col);
+      B.tri(pl, 0, m, al, l, 0, col);
+      B.tri(pm, pAl, pr, 0, r, 0, col);
+      B.tri(pm, pAl, r, 0, m, al, col);
     }
-    prev = cur;
+    prev = i; pAl = al; pm = m;
   }
 }
 
 // Soft round billboard (hexagon fan) at world point p, radius r.
+const bq = [0, 0, 0, 0], bE = [[0, 0, 0, 0], [0, 0, 0, 0]];
 function blob(B, sp, p, r, col, al, spin = 0) {
-  const q = sp.apply(R.V, p);
-  const a = unit(cross(q, [0, 1, 0])) || [1, 0, 0], b = unit(cross(q, a));
-  if (!b) return;
+  const q = sp.applyInto(bq, R.V, p);
+  // a = unit(q × up) or x; b = unit(q × a)
+  let a0 = -q[2], a1 = 0, a2 = q[0];
+  const an = Math.sqrt(a0 * a0 + a2 * a2);
+  if (an > 1e-12) { a0 /= an; a2 /= an; } else { a0 = 1; a2 = 0; }
+  let b0 = q[1] * a2 - q[2] * a1, b1 = q[2] * a0 - q[0] * a2, b2 = q[0] * a1 - q[1] * a0;
+  const bn = Math.sqrt(b0 * b0 + b1 * b1 + b2 * b2);
+  if (!(bn > 1e-12)) return;
+  b0 /= bn; b1 /= bn; b2 /= bn;
   const rr = widen(sp, q, r);
-  let last = null;
   for (let k = 0; k <= 6; k++) {
     const t = spin + (TAU * k) / 6, c = Math.cos(t), s = Math.sin(t);
-    const e = step(sp, q, [a[0] * c + b[0] * s, a[1] * c + b[1] * s, a[2] * c + b[2] * s], rr);
-    if (last) B.tri(q, al, last, 0, e, 0, col);
-    last = e;
+    const e = step(bE[k & 1], sp, q, a0 * c + b0 * s, a1 * c + b1 * s, a2 * c + b2 * s, rr);
+    if (k) B.tri(q, al, bE[(k & 1) ^ 1], 0, e, 0, col);
   }
 }
 
@@ -131,10 +149,18 @@ function blob(B, sp, p, r, col, al, spin = 0) {
 
 let list = []; // {w, age, life, draw(e, f)} with f = age / life
 const beams = new Map(); // shooter id → lightning {w, B, len, t, rgb}
-export const rayPoint = (sp, B, t) => sp.apply(B, [0, 0, -sp.S(t), sp.C(t)]);
+const lp = [0, 0, 0, 0];
+// B·trans_z(−t)·(x, y, 0, c) without building the translation: (x, y, −S(t)c, C(t)c)
+const alongInto = (o, sp, B, t, x, y, c) => { lp[0] = x; lp[1] = y; lp[2] = -sp.S(t) * c; lp[3] = sp.C(t) * c; return sp.applyInto(o, B, lp); };
+export const rayPointInto = (o, sp, B, t) => alongInto(o, sp, B, t, 0, 0, 1);
+export const rayPoint = (sp, B, t) => rayPointInto([0, 0, 0, 0], sp, B, t);
 const frameAt = (sp, p) => sp.transl(sp.log(p));
 const randFrame = (sp, p) => mul(mul(frameAt(sp, p), sp.rot(0, 2, Math.random() * TAU)), sp.rot(1, 2, Math.random() * 3.2 - 1.6));
-const path = (sp, B, t0, t1, n) => Array.from({ length: n + 1 }, (_, i) => rayPoint(sp, B, t0 + ((t1 - t0) * i) / n));
+const pts4 = (n) => Array.from({ length: n }, () => [0, 0, 0, 0]);
+const pathInto = (pts, sp, B, t0, t1, n) => { for (let i = 0; i <= n; i++) rayPointInto(pts[i], sp, B, t0 + ((t1 - t0) * i) / n); return pts; };
+const path = (sp, B, t0, t1, n) => pathInto(pts4(n + 1), sp, B, t0, t1, n);
+const fT = new Float64Array(16), fM = new Float64Array(16), fO = [0, 0, 0, 1], fF = [0, 0, 0, 0];
+const TRACE_GLOW = (i) => 0.3 + 0.1 * i, TRACE_SMOKE = (i) => 0.2 + 0.1 * i, RAIL_CORE = [1, 1, 1], LG_CORE = [0.85, 0.95, 1];
 
 function add(w, life, draw) { list.push({ w, age: 0, life, draw }); }
 
@@ -142,10 +168,11 @@ function add(w, life, draw) { list.push({ w, age: 0, life, draw }); }
 export function sparks(w, p, n, col, speed = 2.2, life = 0.28) {
   const sp = getWorld(w).sp, sc = getWorld(w).W.scale;
   for (let i = 0; i < n; i++) {
-    const F = randFrame(sp, p), v = speed * sc * (0.5 + Math.random()), l = life * (0.6 + 0.8 * Math.random());
+    const F = randFrame(sp, p), v = speed * sc * (0.5 + Math.random()), l = life * (0.6 + 0.8 * Math.random()), pts = pts4(2);
     add(w, l, (e, f) => {
       const d = v * f * l * (1 - 0.4 * f);
-      const pts = [rayPoint(sp, F, Math.max(0, d - 0.05 * sc)), rayPoint(sp, F, d)];
+      rayPointInto(pts[0], sp, F, Math.max(0, d - 0.05 * sc));
+      rayPointInto(pts[1], sp, F, d);
       ribbon(e.glow, sp, pts, 0.006 * sc, col, 1 - f);
       ribbon(e.smoke, sp, pts, 0.004 * sc, col, 0.8 * (1 - f));
     });
@@ -164,7 +191,7 @@ export function flash(w, p, r, col, life = 0.08) {
 // a smoke puff that swells, rises a little and fades (alpha-blended)
 export function puff(w, p, r, col = [0.62, 0.6, 0.58], life = 0.7, al = 0.45) {
   const sp = getWorld(w).sp, sc = getWorld(w).W.scale, F = frameAt(sp, p), rise = (0.05 + 0.1 * Math.random()) * sc, spin = Math.random() * TAU;
-  add(w, life, (e, f) => blob(e.smoke, sp, sp.apply(mul(F, sp.trans(1, rise * f)), [0, 0, 0, 1]), r * sc * (0.5 + 1.2 * Math.sqrt(f)), col, al * (1 - f) * Math.min(1, f * 12), spin));
+  add(w, life, (e, f) => blob(e.smoke, sp, sp.applyInto(fF, mulInto(fM, F, sp.transInto(fT, 1, rise * f)), fO), r * sc * (0.5 + 1.2 * Math.sqrt(f)), col, al * (1 - f) * Math.min(1, f * 12), spin));
 }
 
 // Death: a flash and a puff of the player's colour, white-hot sparks, and a
@@ -181,15 +208,17 @@ export function gibs(w, M, rgb, body, n = 7) {
   for (let i = 0; i < n; i++) {
     const a = Math.random() * TAU, h = (0.5 + Math.random()) * sc, vx = h * Math.cos(a), vz = h * Math.sin(a), vy = (1 + Math.random() * 1.2) * sc;
     const life = 0.9 + Math.random() * 0.5, r = (0.012 + Math.random() * 0.012) * sc, col = Math.random() < 0.5 ? rgb : dark;
-    const at = (t) => {
+    const pts = pts4(2), loc = [0, 0, 0, 0];
+    const at = (o, t) => {
       const land = (2 * vy) / g, tt = Math.min(t, land), slide = Math.max(0, t - land); // after landing it skids a little
       const k = tt + 0.25 * slide * (1 - Math.min(1, slide * 2));
-      return sp.apply(M, sp.fermi(vx * k, Math.max(0.01 * sc, body * (1 - tt / land) + vy * tt - (g * tt * tt) / 2), vz * k));
+      return sp.applyInto(o, M, sp.fermiInto(loc, vx * k, Math.max(0.01 * sc, body * (1 - tt / land) + vy * tt - (g * tt * tt) / 2), vz * k));
     };
     add(w, life, (e, f) => {
       const t = f * life, al = f < 0.6 ? 1 : (1 - f) / 0.4;
-      const p = at(t);
-      ribbon(e.glow, sp, [at(Math.max(0, t - 0.05)), p], r * 0.6, rgb, 0.5 * al);
+      at(pts[0], Math.max(0, t - 0.05));
+      const p = at(pts[1], t);
+      ribbon(e.glow, sp, pts, r * 0.6, rgb, 0.5 * al);
       blob(e.smoke, sp, p, r, col, 0.9 * al);
       blob(e.glow, sp, p, r * 0.7, hot, 0.6 * al);
     });
@@ -199,13 +228,13 @@ export function gibs(w, M, rgb, body, n = 7) {
 // MG tracer: a bright streak racing down the ray. Seen from the gun it is
 // nearly end-on, so it is long and only its tail near the muzzle reads on screen.
 export function tracer(w, B, len, col) {
-  const sp = getWorld(w).sp, sc = getWorld(w).W.scale, v = 35 * sc, L = 2.2 * sc;
+  const sp = getWorld(w).sp, sc = getWorld(w).W.scale, v = 35 * sc, L = 2.2 * sc, pts = pts4(7);
   add(w, (len + L) / v, (e, f) => {
     const head = Math.min(len, f * (len + L)), tail = Math.max(0, head - L);
     if (head - tail < 1e-4) return;
-    const pts = path(sp, B, tail, head, 6);
-    ribbon(e.glow, sp, pts, 0.005 * sc, col, (i) => 0.3 + 0.1 * i);
-    ribbon(e.smoke, sp, pts, 0.0035 * sc, col, (i) => 0.2 + 0.1 * i);
+    pathInto(pts, sp, B, tail, head, 6);
+    ribbon(e.glow, sp, pts, 0.005 * sc, col, TRACE_GLOW);
+    ribbon(e.smoke, sp, pts, 0.0035 * sc, col, TRACE_SMOKE);
   });
 }
 
@@ -224,13 +253,13 @@ export function rail(w, B, len, col) {
   const n = Math.max(2, Math.min(160, Math.ceil(len / (0.3 * sc))));
   const core = path(sp, B, 0, len, n);
   const ds = 0.02 * sc, m = Math.min(900, Math.ceil(len / ds)), twist = TAU / (0.18 * sc);
-  const frames = Array.from({ length: m + 1 }, (_, i) => mul(B, sp.trans(2, -i * ds)));
+  const pts = pts4(m + 1);
   add(w, life, (e, f) => {
     const a = (1 - f) ** 1.3;
-    ribbon(e.glow, sp, core, 0.007 * sc, [1, 1, 1], a);
+    ribbon(e.glow, sp, core, 0.007 * sc, RAIL_CORE, a);
     ribbon(e.glow, sp, core, 0.022 * sc, col, 0.5 * a);
     const r = (0.022 + 0.05 * f) * sc, s = sp.S(r), c = sp.C(r);
-    const pts = frames.map((F, i) => sp.apply(F, [s * Math.cos(i * ds * twist), s * Math.sin(i * ds * twist), 0, c]));
+    for (let i = 0; i <= m; i++) alongInto(pts[i], sp, B, i * ds, s * Math.cos(i * ds * twist), s * Math.sin(i * ds * twist), c);
     ribbon(e.glow, sp, pts, 0.006 * sc, col, 0.9 * a);
     ribbon(e.smoke, sp, pts, 0.005 * sc, col, 0.7 * a);
     ribbon(e.smoke, sp, core, 0.004 * sc, col, 0.5 * a);
@@ -240,28 +269,29 @@ export function rail(w, B, len, col) {
 // Lightning: one live beam per shooter, re-jittered every frame while it's held.
 export function lightning(id, w, B, len, col, hold = 0.07) {
   const b = beams.get(id);
-  if (b) Object.assign(b, { w, B, len, t: hold, col });
-  else beams.set(id, { w, B, len, t: hold, col, sparkT: 0 });
+  if (b) { b.w = w; b.B = B; b.len = len; b.t = hold; b.col = col; }
+  else beams.set(id, { w, B, len, t: hold, col, sparkT: 0, pts: [] });
 }
 export function lightningOff(id) { beams.delete(id); }
 
 function drawBeam(e, sp, sc, b) {
-  const seg = 0.11 * sc, n = Math.max(2, Math.ceil(b.len / seg));
+  const seg = 0.11 * sc, n = Math.max(2, Math.ceil(b.len / seg)), pts = b.pts;
+  while (pts.length < n + 1) pts.push([0, 0, 0, 0]);
   // jagged path: points along the ray pushed sideways in its Fermi frame
-  const pts = [];
   for (let i = 0; i <= n; i++) {
     const t = (b.len * i) / n, j = i === 0 || i === n ? 0 : 0.025 * sc, a = Math.random() * TAU, r = j * Math.random();
-    pts.push(sp.apply(mul(b.B, sp.trans(2, -t)), [sp.S(r) * Math.cos(a), sp.S(r) * Math.sin(a), 0, sp.C(r)]));
+    alongInto(pts[i], sp, b.B, t, sp.S(r) * Math.cos(a), sp.S(r) * Math.sin(a), sp.C(r));
   }
-  ribbon(e.glow, sp, pts, 0.03 * sc, b.col, 0.35);
-  ribbon(e.smoke, sp, pts, 0.012 * sc, b.col, 0.5);
-  ribbon(e.glow, sp, pts, 0.008 * sc, [0.85, 0.95, 1], 1);
+  ribbon(e.glow, sp, pts, 0.03 * sc, b.col, 0.35, n + 1);
+  ribbon(e.smoke, sp, pts, 0.012 * sc, b.col, 0.5, n + 1);
+  ribbon(e.glow, sp, pts, 0.008 * sc, LG_CORE, 1, n + 1);
   blob(e.glow, sp, pts[n], 0.06 * sc, b.col, 0.7, Math.random() * TAU);
 }
 
 export function updateFx(dt) {
-  for (const x of list) x.age += dt;
-  list = list.filter((x) => x.age < x.life);
+  let k = 0;
+  for (const x of list) { x.age += dt; if (x.age < x.life) list[k++] = x; }
+  list.length = k;
   for (const [id, b] of beams) {
     b.t -= dt;
     if (b.t <= 0) { beams.delete(id); continue; }
@@ -278,17 +308,19 @@ export function clearFx() { list = []; beams.clear(); }
 // Call at the end of a world pass, after beginPass. The geometry is built in
 // camera space, so the spherical long-way pass (same view matrix) reuses the
 // batches already uploaded for the short way instead of rebuilding them.
-let built = { V: null, v: null };
+const built = { V: null, v: null };
+// the per-pass handle effects draw through (sp: the pass's space)
+const E = { glow: glowB, smoke: smokeB, sp: null, blob: (B, p, r, col, al, spin) => blob(B, E.sp, p, r, col, al, spin), ribbon: (B, pts, w, col, al) => ribbon(B, E.sp, pts, w, col, al) };
 export function drawFx(v, extra) {
   if (!prog) setup();
   const sp = v.sp, sc = v.W.scale, reuse = built.V === R.V && built.v === v;
   if (!reuse) {
     glowB.n = smokeB.n = 0;
-    const e = { glow: glowB, smoke: smokeB, blob: (B, p, r, col, al, spin) => blob(B, sp, p, r, col, al, spin), ribbon: (B, pts, w, col, al) => ribbon(B, sp, pts, w, col, al) };
-    for (const x of list) if (x.w === v.key) x.draw(e, x.age / x.life);
-    for (const b of beams.values()) if (b.w === v.key) drawBeam(e, sp, sc, b);
-    extra?.(e);
-    built = { V: R.V, v };
+    E.sp = sp;
+    for (const x of list) if (x.w === v.key) x.draw(E, x.age / x.life);
+    for (const b of beams.values()) if (b.w === v.key) drawBeam(E, sp, sc, b);
+    extra?.(E);
+    built.V = R.V; built.v = v;
   }
   if (!glowB.n && !smokeB.n) return;
   const { U } = prog, W = v.W;

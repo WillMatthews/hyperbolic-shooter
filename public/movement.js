@@ -22,7 +22,7 @@
 // Both: crouch (cmd.crouch) lowers the eye and the hitbox and slows walking;
 // landing crouched at speed starts a slide: SLIDE.time s of low friction.
 
-import { ORIGIN, mul, pos, walkable, propSpan, STEP_UP, PLAYER_TALL } from './geom.js';
+import { ORIGIN, mul, mulInto, pos, posInto, walkable, propSpan, STEP_UP, PLAYER_TALL } from './geom.js';
 import { QU, PAD, PLAYER, CROUCH } from './shared.js';
 import { hop, blocked } from './portalgeo.js';
 
@@ -37,8 +37,13 @@ const BUMPS = 4;     // wall clips per frame (Q3 uses 4)
 const SKIN = 0.002;  // stand-off from a wall after a clip (player units)
 const DIRS = Array.from({ length: 16 }, (_, i) => [Math.cos((i * Math.PI) / 8), Math.sin((i * Math.PI) / 8)]);
 
-const stepTo = (sp, M, dx, dz) => sp.planeFix(mul(M, sp.transl([dx, 0, dz])));
-const free = (view, M, y) => walkable(view.sp, view.T, pos(M), view.W.scale, y) && !blocked(view, pos(M));
+// stepTo(.., o): into o (a probe), else a new frame
+const sT = new Float64Array(16), sV = [0, 0, 0], fP = [0, 0, 0, 0], probe = new Float64Array(16);
+function stepTo(sp, M, dx, dz, o = new Float64Array(16)) {
+  sV[0] = dx; sV[1] = 0; sV[2] = dz;
+  return sp.planeFix(mulInto(o, M, sp.translInto(sT, sV)));
+}
+const free = (view, M, y) => walkable(view.sp, view.T, posInto(fP, M), view.W.scale, y) && !blocked(view, fP);
 
 // Re-express the velocity in the current frame. If the frame only turned since
 // the last step (mouse, arrow keys), rotate the velocity the other way; if it
@@ -92,7 +97,7 @@ function wallNormal(view, M, y) {
   const sp = view.sp, r = PROBE * view.W.scale;
   let nx = 0, nz = 0, hits = 0;
   for (const [c, s] of DIRS)
-    if (!free(view, stepTo(sp, M, c * r, s * r), y)) { nx -= c; nz -= s; hits++; }
+    if (!free(view, stepTo(sp, M, c * r, s * r, probe), y)) { nx -= c; nz -= s; hits++; }
   const n = Math.hypot(nx, nz);
   if (hits === DIRS.length || n < 1e-6) return null;
   return [nx / n, nz / n];
@@ -103,12 +108,13 @@ function wallNormal(view, M, y) {
 // the remaining time sliding (PM_SlideMove, with a probed normal instead of a trace).
 // A grounded player follows the ground each substep: up steps and ramps, down
 // ramps, and off the edge of anything taller than a step.
+const followS = { g: 0, ceil: Infinity, block: false };
 function slide(view, me, dt) {
   const sp = view.sp, sc = view.W.scale;
   let left = dt, bumps = 0;
   const follow = () => {
     if (!me.ground) return;
-    const g = propSpan(sp, view.T, pos(me.M), me.y, sc).g;
+    const g = propSpan(sp, view.T, posInto(fP, me.M), me.y, sc, undefined, followS).g;
     if (g >= me.y - STEP_UP * sc) me.y = g; else me.ground = false;
   };
   // already inside scenery (e.g. a portal exit overlapping a pillar): move freely to get out
@@ -122,7 +128,7 @@ function slide(view, me, dt) {
     let lo = 0, hi = 1;
     for (let i = 0; i < 6; i++) {
       const f = (lo + hi) / 2;
-      if (free(view, stepTo(sp, me.M, me.vx * h * f, me.vz * h * f), me.y)) lo = f; else hi = f;
+      if (free(view, stepTo(sp, me.M, me.vx * h * f, me.vz * h * f, probe), me.y)) lo = f; else hi = f;
     }
     if (lo > 0) { me.M = stepTo(sp, me.M, me.vx * h * lo, me.vz * h * lo); follow(); }
     left -= h * lo;

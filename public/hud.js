@@ -3,7 +3,7 @@
 // floating damage numbers, HP/score readout, kill feed, scoreboard, death screen, spawn shield, the
 // CTF compass, and the line-of-sight test that hides floating labels behind scenery.
 
-import { WORLDS, solidAt, pos, fmtK } from './geom.js';
+import { WORLDS, solidAt, posInto, fmtK } from './geom.js';
 import { ARSENAL, ITEMS } from './shared.js';
 import { TEAM, TEAMS } from './modes.js';
 import { drawCrosshair } from './crosshair.js';
@@ -253,18 +253,19 @@ export function shield(a) { $('shield').style.opacity = a; }
 // linear blend of the end points stays on the geodesic in all three models).
 // Results are cached per key for a few frames; the last stretch is skipped so
 // the label's own avatar never hides it.
-const seen = new Map();
+const seen = new Map(), lhA = [0, 0, 0, 0], lhB = [0, 0, 0, 0], lhP = [0, 0, 0, 0];
 export function labelHidden(key, v, C, p) {
   const now = performance.now(), c = seen.get(key);
   if (c && now - c.t < 120) return c.hidden;
-  const sp = v.sp, sc = v.W.scale, a = pos(C), b = sp.apply(C, p);
+  const sp = v.sp, sc = v.W.scale, a = posInto(lhA, C), b = sp.applyInto(lhB, C, p);
   const n = Math.min(240, Math.ceil(sp.dist(a, b) / (0.1 * sc)));
   let hidden = false;
   for (let i = 1; i < n - 1 && !hidden; i++) {
     const t = i / n;
-    hidden = solidAt(sp, v.T, sp.norm(a.map((x, k) => x * (1 - t) + b[k] * t)), sc);
+    for (let k = 0; k < 4; k++) lhP[k] = a[k] * (1 - t) + b[k] * t;
+    hidden = solidAt(sp, v.T, sp.normInto(lhP, lhP), sc);
   }
-  seen.set(key, { t: now, hidden });
+  if (c) { c.t = now; c.hidden = hidden; } else seen.set(key, { t: now, hidden });
   if (seen.size > 200) seen.clear();
   return hidden;
 }

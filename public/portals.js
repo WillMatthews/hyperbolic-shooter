@@ -6,10 +6,10 @@
 // what lies on the far side of its partner. The geometry (crossing, carrying,
 // hitscan continuation) is in portalgeo.js, shared with the server.
 
-import { ORIGIN, mul, pos, transfer, fmtK } from './geom.js';
+import { ORIGIN, mulInto, posInto, transfer, fmtK } from './geom.js';
 import { setWorldLookup, destOf, hop, bulletHop, blocked } from './portalgeo.js';
 import { PORTAL } from './shared.js';
-import { gl, beginPass, draw, R } from './render.js';
+import { gl, beginPass, draw, opts, R } from './render.js';
 import { drawSky } from './sky.js';
 import { getWorld } from './world.js';
 
@@ -20,6 +20,13 @@ setWorldLookup(getWorld);
 export { destOf, hop, bulletHop, blocked };
 
 const SAMPLES = [[-1, 0], [1, 0], [-1, 1], [1, 1], [0, 0.5]];
+const SIGNS2 = [1, -1], SIGNS1 = [1];
+const PV = new Float64Array(16), Qm = new Float64Array(16), pq = [0, 0, 0, 0], pf = [0, 0, 0, 0], O_FILM = opts({ glow: 1 });
+// is any sample point of portal frame PV's opening in front of the camera?
+function inFront(sp, sc, PV) {
+  for (const [x, y] of SAMPLES) if (sp.applyInto(pq, PV, sp.fermiInto(pf, x * PORTAL.w * sc, y * PORTAL.h * sc, 0))[2] < 0.1 * sc) return true;
+  return false;
+}
 
 // After the current world is drawn: for each portal in view, stencil its
 // opening, paint the destination's sky into it at far depth, draw the
@@ -29,12 +36,11 @@ const SAMPLES = [[-1, 0], [1, 0], [-1, 1], [1, 1], [0, 0.5]];
 export function renderPortals(v, C, V, renderWorld) {
   const sp = v.sp, sc = v.W.scale, m = v.meshes;
   for (const p of v.L.portals) {
-    const PV = mul(V, p.P);
-    const front = SAMPLES.some(([x, y]) => sp.apply(PV, sp.fermi(x * PORTAL.w * sc, y * PORTAL.h * sc, 0))[2] < 0.1 * sc);
-    if (!front) continue;
-    if (sp.dist(pos(PV), ORIGIN) > v.W.cull) {
+    mulInto(PV, V, p.P);
+    if (!inFront(sp, sc, PV)) continue;
+    if (sp.dist(posInto(pq, PV), ORIGIN) > v.W.cull) {
       beginPass(v, V, 1);
-      draw(m.opening, p.P, p.film, { glow: 1 });
+      draw(m.opening, p.P, p.film, O_FILM);
       continue;
     }
     const [dv, dp] = destOf(p);
@@ -56,10 +62,10 @@ export function renderPortals(v, C, V, renderWorld) {
 
     // row 2 of (partner frame)⁻¹·camera' is the partner's local z in camera
     // coords; keep the side opposite the camera
-    const Q = mul(dp.Pinv, C2), s = Q[14] > 0 ? -1 : 1;
+    const Q = mulInto(Qm, dp.Pinv, C2), s = Q[14] > 0 ? -1 : 1;
     const clip = [Q[2] * s, Q[6] * s, Q[10] * s, Q[14] * s];
     R.skip = dp;
-    for (const sign of dv.W.K > 0 ? [1, -1] : [1]) renderWorld(dv, V2, sign, clip);
+    for (const sign of dv.W.K > 0 ? SIGNS2 : SIGNS1) renderWorld(dv, V2, sign, clip);
     R.skip = null;
 
     gl.colorMask(false, false, false, false);
@@ -79,10 +85,10 @@ export const portalTitle = (W) => `${W.name.toUpperCase()} · K = ${fmtK(W)}`;
 export function portalTags(v, V, tag) {
   const sp = v.sp, sc = v.W.scale;
   for (const p of v.L.portals) {
-    const q = sp.apply(mul(V, p.P), sp.fermi(0, (PORTAL.h + 0.2) * sc, 0));
+    const q = sp.applyInto(pq, mulInto(PV, V, p.P), sp.fermiInto(pf, 0, (PORTAL.h + 0.2) * sc, 0));
     if (sp.dist(q, ORIGIN) > Math.min(v.W.cull * 0.8, 5 * sc)) continue;
     const W = getWorld(p.dest).W;
-    tag(q, `→ ${W.name}  K ${fmtK(W)}`, css(p.glow));
+    tag(q, (p.tagText ||= `→ ${W.name}  K ${fmtK(W)}`), (p.tagCss ||= css(p.glow)));
   }
 }
 

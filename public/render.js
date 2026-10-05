@@ -371,8 +371,8 @@ function hemi(W) {
 }
 
 // last values of per-draw uniforms (they persist in the program between passes)
-const last = { tint0: NaN, tint1: NaN, tint2: NaN, lines: NaN, glow: NaN, mat: NaN, wall: NaN, tower: NaN, hull: 0 };
-const set1 = (k, v, fn) => { if (last[k] !== v) { last[k] = v; fn(v); } };
+const lastTint = new Float64Array([NaN, NaN, NaN]), tintF = new Float32Array(3);
+const last = { lines: NaN, glow: NaN, mat: NaN, wall: NaN, tower: NaN, hull: 0 };
 
 // Set up the main program for drawing world `view` from view matrix V.
 export function beginPass(view, V, sign, clip = null) {
@@ -397,29 +397,48 @@ export function beginPass(view, V, sign, clip = null) {
   gl.uniform2f(U.uTile, view.T ? view.T.p : 4, view.T ? view.T.r / W.scale : 1);
 }
 
+// draw() options, made once and reused: opts({cull: 1, mat: 'metal'}). A fixed
+// shape whose number fields are tagged (they start out null). draw() is called
+// from many sites with many option shapes, and reading a double-valued field
+// through a megamorphic load allocates a box per read: with plain literals such
+// as {cull: T.r} that was most of the per-frame garbage.
+export class DrawOpts {
+  constructor({ lines = 0, glow = 0, cull = 0, alpha = 1, mat = 'plain', ao = null, hull = 0, hullC = null } = {}) {
+    this.lines = this.glow = this.cull = this.alpha = this.hull = null;
+    this.lines = lines; this.glow = glow; this.cull = cull; this.alpha = alpha;
+    this.mat = mat; this.ao = ao; this.hull = hull; this.hullC = hullC;
+  }
+}
+export const opts = (o) => new DrawOpts(o);
+const NO_OPTS = opts();
+
 // Draw mesh with model isometry M. cull > 0 skips it when farther than the
 // world's cull distance + cull (an object radius in curvature units).
 // mat: a MAT name; ao: {wall, tower} for floor tiles (wall-edge mask, tower on the tile);
 // hull: outline width (curvature units), pushed out from hullC (local coords).
-export function draw(mesh, M, tint, { lines = 0, glow = 0, cull = 0, alpha = 1, mat = 'plain', ao = null, hull = 0, hullC = null } = {}) {
+export function draw(mesh, M, tint, { lines = 0, glow = 0, cull = 0, alpha = 1, mat = 'plain', ao = null, hull = 0, hullC = null } = NO_OPTS) {
   const { U } = main, view = R.view, K = view.W.K;
   mulTo(MV, R.V, M);
   if (cull && K <= 0) {
-    const d = K < 0 ? Math.acosh(Math.max(1, MV[15])) : Math.hypot(MV[12], MV[13], MV[14]) / MV[15];
+    const d = K < 0 ? Math.acosh(Math.max(1, MV[15])) : Math.sqrt(MV[12] * MV[12] + MV[13] * MV[13] + MV[14] * MV[14]) / MV[15];
     if (d > view.W.cull + cull) return;
   }
   f32.set(MV);
   gl.uniformMatrix4fv(U.uMV, false, f32);
-  if (last.tint0 !== tint[0] || last.tint1 !== tint[1] || last.tint2 !== tint[2]) {
-    last.tint0 = tint[0]; last.tint1 = tint[1]; last.tint2 = tint[2];
-    gl.uniform3f(U.uTint, tint[0], tint[1], tint[2]);
+  // (typed arrays, not uniform3f: passing doubles to the GL binding boxes them)
+  if (lastTint[0] !== tint[0] || lastTint[1] !== tint[1] || lastTint[2] !== tint[2]) {
+    lastTint[0] = tintF[0] = tint[0]; lastTint[1] = tintF[1] = tint[1]; lastTint[2] = tintF[2] = tint[2];
+    gl.uniform3fv(U.uTint, tintF);
   }
-  set1('lines', lines, (v) => gl.uniform1f(U.uLines, v));
-  set1('glow', glow, (v) => gl.uniform1f(U.uGlow, v));
-  set1('mat', MAT[mat] ?? 0, (v) => gl.uniform1i(U.uMat, v));
+  // (inline compares, not closures: this runs ~1000 times a frame)
+  if (last.lines !== lines) { last.lines = lines; gl.uniform1f(U.uLines, lines); }
+  if (last.glow !== glow) { last.glow = glow; gl.uniform1f(U.uGlow, glow); }
+  const mi = MAT[mat] ?? 0;
+  if (last.mat !== mi) { last.mat = mi; gl.uniform1i(U.uMat, mi); }
   if (ao) {
-    set1('wall', ao.wall | 0, (v) => gl.uniform1i(U.uWall, v));
-    set1('tower', ao.tower ? 1 : 0, (v) => gl.uniform1f(U.uTower, v));
+    const wl = ao.wall | 0, tw = ao.tower ? 1 : 0;
+    if (last.wall !== wl) { last.wall = wl; gl.uniform1i(U.uWall, wl); }
+    if (last.tower !== tw) { last.tower = tw; gl.uniform1f(U.uTower, tw); }
   }
   if (hull) { gl.uniform1f(U.uHull, hull); gl.uniform3fv(U.uHullC, hullC); }
   if (alpha !== 1) gl.uniform1f(U.uAlpha, alpha);

@@ -1,6 +1,6 @@
-import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
+import { WORLDS, ORIGIN, solidAt, mul, mulInto, pos, posInto, fmtK } from './geom.js';
 import { ARSENAL, ITEMS, newKit, useful, propSig, bodyY, slotToward, ringDist } from './shared.js';
-import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen, R } from './render.js';
+import { gl, canvas, main, beginPass, draw, opts, resize, setFov, toScreen, R } from './render.js';
 import { postBegin, postEnd, postInfo } from './post.js';
 import { clearFx, gibs } from './fx.js';
 import { getWorld, builtWorlds } from './world.js';
@@ -57,7 +57,7 @@ let teamScore = null;                       // team modes: [red, blue]
 const teamMode = () => lobby.M.phase !== 'lobby' && teamsOn(lobby.M.settings);
 // the colour a player shows: their team's in team modes, else their own
 const shownColor = (team, color) => (team && teamMode() ? TEAM[team].color : color);
-const myRGB = () => (myTeam && teamMode() ? TEAM[myTeam].rgb : hexRGB(myColor));
+const myRGB = () => (myTeam && teamMode() ? TEAM[myTeam].rgb : myAccent());
 // a teammate's shots can't hurt me (and mine can't hurt them) with friendly fire off
 const immune = (id) => { const r = remotes.get(id); return !!(myTeam && r?.team === myTeam && teamMode() && !lobby.M.settings.friendlyFire); };
 
@@ -151,13 +151,20 @@ function flinch(id, by, relayed = false) {
   if (a?.M && a.w === r.w && v) { const q = v.sp.apply(v.sp.inv(r.M), pos(a.M)); phi = Math.atan2(q[0], -q[2]); }
   Object.assign(r, { flinchAt: now, flinchBy: by, flinchPhi: phi });
 }
-// r's avatar frame and tint, flinching if it was just hit
+// r's avatar frame and tint, flinching if it was just hit (into shared
+// scratch: valid until the next call)
+const pose = { F: new Float64Array(16), tint: null, glow: 0 }, poseTint = [0, 0, 0], poseT = new Float64Array(16);
 function avatarPose(v, r) {
-  const sp = v.sp, F = mul(r.M, sp.trans(1, r.y)), e = r.flinchAt ? 1 - (performance.now() - r.flinchAt) / (FLINCH_T * 1000) : 0;
-  if (e <= 0) return [F, r.rgb, 0];
-  const k = e * e, phi = r.flinchPhi || 0;
-  const G = mul(mul(mul(mul(F, sp.rot(0, 2, phi)), sp.trans(2, 0.035 * k * v.W.scale)), sp.rot(1, 2, 0.32 * k)), sp.rot(0, 2, -phi));
-  return [G, r.rgb.map((c) => c + (1 - c) * Math.min(1, 1.2 * e)), e];
+  const sp = v.sp, F = mulInto(pose.F, r.M, sp.transInto(poseT, 1, r.y)), e = r.flinchAt ? 1 - (performance.now() - r.flinchAt) / (FLINCH_T * 1000) : 0;
+  if (e <= 0) { pose.glow = 0; pose.tint = r.rgb; return pose; }
+  const k = e * e, phi = r.flinchPhi || 0, w = Math.min(1, 1.2 * e), t = (pose.tint = poseTint);
+  mulInto(F, F, sp.rotInto(poseT, 0, 2, phi));
+  mulInto(F, F, sp.transInto(poseT, 2, 0.035 * k * v.W.scale));
+  mulInto(F, F, sp.rotInto(poseT, 1, 2, 0.32 * k));
+  mulInto(F, F, sp.rotInto(poseT, 0, 2, -phi));
+  for (let i = 0; i < 3; i++) t[i] = r.rgb[i] + (1 - r.rgb[i]) * w;
+  pose.glow = e;
+  return pose;
 }
 
 // ---------------------------------------------------------------- networking
@@ -537,20 +544,34 @@ function sendState(dt) {
 // Draw everything in world v as seen through view matrix V.
 // sign = -1 is the spherical long-way-round pass; clip limits drawing to one
 // side of a plane (used for portal views).
+const avOpts = { crouch: false, glow: 0, accent: null }, selfM = new Float64Array(16), selfT = new Float64Array(16);
+let rwV = null, rwHide = 0;
+let accentHex = '', accentRGB = null;
+const myAccent = () => (accentHex === myColor ? accentRGB : (accentRGB = hexRGB((accentHex = myColor))));
+function drawRemote(r, id) {
+  if (!r.M || r.w !== rwV.key || r.dead || id === rwHide) return;
+  const p = avatarPose(rwV, r);
+  avOpts.crouch = r.crouch; avOpts.glow = p.glow; avOpts.accent = r.accent || null;
+  rwV.drawAvatar(p.F, p.tint, avOpts);
+}
 function renderWorld(v, V, sign, clip = null) {
   beginPass(v, V, sign, clip);
   v.drawStatic();
   const m = v.meshes, sp = v.sp, sc = v.W.scale;
-  const hide = (me.spec || me.dead) && hiddenId();
-  for (const [id, r] of remotes)
-    if (r.M && r.w === v.key && !r.dead && id !== hide) { const [F, tint, glow] = avatarPose(v, r); v.drawAvatar(F, tint, { crouch: r.crouch, glow, accent: r.accent }); }
+  rwV = v; rwHide = (me.spec || me.dead) && hiddenId();
+  remotes.forEach(drawRemote);
   const self = sign < 0 && v === view && !clip && !me.dead && !me.spec; // the long way round: my own back
-  if (self) v.drawAvatar(mul(me.M, sp.trans(1, me.y)), myRGB(), { crouch: me.crouch, accent: myTeam && teamMode() ? hexRGB(myColor) : null });
+  if (self) {
+    avOpts.crouch = me.crouch; avOpts.glow = 0;
+    avOpts.accent = myTeam && teamMode() ? myAccent() : null;
+    v.drawAvatar(mulInto(selfM, me.M, sp.transInto(selfT, 1, me.y)), myRGB(), avOpts);
+  }
   if (flags) drawFlags(v, self);
   v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
-  for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
+  for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, GLOW);
   drawWeaponFx(v);
 }
+const GLOW = opts({ glow: 1 });
 
 // CTF: stands in base worlds, flags at home, dropped (with a beacon) or on
 // their carrier's back (beacon too, so a carrier shows from afar). My own
@@ -624,14 +645,17 @@ function render() {
 // ---------------------------------------------------------------- HUD
 
 const mm = $('minimap').getContext('2d');
-function mapXY(p) {
+const mmV = new Float64Array(16), mmHere = [0, 0, 0, 0], mmP = [0, 0, 0, 0], mmQ = [0, 0, 0, 0], mmXY = [0, 0, 0, 0, 0, 0, 0, 0], mapO = [0, 0];
+// map coords of camera-space point p (into a shared pair: use at once), or null
+function mapXY(p, o = mapO) {
   // Poincaré disk (H), stereographic (S), scaled plane (E); forward is up
   const W = view.W;
-  if (W.K === 0) return [p[0] / W.mapR, p[2] / W.mapR];
+  if (W.K === 0) { o[0] = p[0] / W.mapR; o[1] = p[2] / W.mapR; return o; }
   const k = W.K > 0 ? 0.42 : 1;
   const d = 1 + p[3];
   if (d < 0.05) return null;
-  return [(p[0] / d) * k, (p[2] / d) * k];
+  o[0] = (p[0] / d) * k; o[1] = (p[2] / d) * k;
+  return o;
 }
 
 let mmT = 0;
@@ -649,14 +673,14 @@ function drawMinimap() {
   mm.fillStyle = 'rgba(15,8,25,0.55)';
   mm.fill();
   mm.clip();
-  const Vp = sp.inv(me.M), here = pos(me.M);
-  const toS = (pt) => { const m = mapXY(sp.apply(Vp, pt)); return m && [S / 2 + m[0] * Rr, S / 2 + m[1] * Rr]; };
+  const Vp = sp.invInto(mmV, me.M), here = posInto(mmHere, me.M);
+  const toS = (pt) => { const m = mapXY(sp.applyInto(mmQ, Vp, pt)); return m && [S / 2 + m[0] * Rr, S / 2 + m[1] * Rr]; };
   mm.strokeStyle = 'rgba(255,244,220,0.45)';
   mm.lineWidth = 0.8;
   mm.beginPath();
   const k = W.K > 0 ? 0.42 : 1;
   for (const t of view.T.tiles) {
-    if (sp.dist(pos(t.M), here) > W.mapR) continue;
+    if (sp.dist(posInto(mmP, t.M), here) > W.mapR) continue;
     for (const seg of t.edges) {
       let px = 0, py = 0, prev = false;
       for (const pt of seg) {
@@ -688,13 +712,20 @@ function drawMinimap() {
   // props: faint footprints (decks brighter), barrels as small red dots, landmarks as dots in their colour
   for (const P of view.L.props) {
     if (P.dead || sp.dist(P.outline[0], here) > W.mapR) continue;
-    const q = P.outline.map(toS);
-    if (q.some((x) => !x)) continue;
-    if (P.dot) { mm.fillStyle = P.dot; mm.beginPath(); mm.arc(q[0][0], q[0][1], P.kind === 'lamp' ? 1.2 : 2, 0, 7); mm.fill(); continue; }
-    if (P.kind === 'barrel') { mm.fillStyle = 'rgba(255,90,60,0.55)'; mm.beginPath(); mm.arc(q[0][0], q[0][1], 1.6, 0, 7); mm.fill(); continue; }
+    // (screen points into mmXY: no per-prop arrays)
+    const n = P.outline.length;
+    let ok = true;
+    for (let i = 0; i < n && ok; i++) {
+      const m = mapXY(sp.applyInto(mmQ, Vp, P.outline[i]));
+      if (!m) ok = false;
+      else { mmXY[2 * i] = S / 2 + m[0] * Rr; mmXY[2 * i + 1] = S / 2 + m[1] * Rr; }
+    }
+    if (!ok) continue;
+    if (P.dot) { mm.fillStyle = P.dot; mm.beginPath(); mm.arc(mmXY[0], mmXY[1], P.kind === 'lamp' ? 1.2 : 2, 0, 7); mm.fill(); continue; }
+    if (P.kind === 'barrel') { mm.fillStyle = 'rgba(255,90,60,0.55)'; mm.beginPath(); mm.arc(mmXY[0], mmXY[1], 1.6, 0, 7); mm.fill(); continue; }
     mm.fillStyle = P.kind === 'platform' || P.kind === 'bridge' || P.kind === 'ramp' ? 'rgba(255,244,220,0.3)' : 'rgba(255,244,220,0.16)';
     mm.beginPath();
-    q.forEach(([x, y], i) => (i ? mm.lineTo(x, y) : mm.moveTo(x, y)));
+    for (let i = 0; i < n; i++) (i ? mm.lineTo(mmXY[2 * i], mmXY[2 * i + 1]) : mm.moveTo(mmXY[0], mmXY[1]));
     mm.fill();
   }
   minimapPortals(mm, view, toS);
@@ -773,6 +804,7 @@ function compass() {
 // Labels behind scenery are hidden (hud.labelHidden samples the sight line).
 // always: shown through scenery (teammates, flag carriers)
 let tagN = 0, tagC = null;
+const tagM = new Float64Array(16), tagP = [0, 0, 0, 0], tagF = [0, 0, 0, 0];
 function tag(p, text, color, key = text, always = false) {
   const s = toScreen(p);
   if (!s || (!always && hud.labelHidden(key, view, tagC, p))) return;
@@ -807,10 +839,17 @@ function drawHUD(C) {
   for (const [id, r] of remotes) {
     if (!r.M || r.w !== me.w || r.dead) continue;
     // teammates' tags always show, in the team colour; enemies' only in sight; a flag carrier's always
-    const mate = teams && myTeam && r.team === myTeam, carrier = flags?.some((f) => f.c === id);
-    const p = sp.apply(mul(V, r.M), sp.fermi(0, (carrier ? 0.72 : 0.4) * sc + r.y, 0));
+    const mate = teams && myTeam && r.team === myTeam;
+    let carrier = false;
+    if (flags) for (const f of flags) if (f.c === id) carrier = true;
+    const p = sp.applyInto(tagP, mulInto(tagM, V, r.M), sp.fermiInto(tagF, 0, (carrier ? 0.72 : 0.4) * sc + r.y, 0));
     if (sp.dist(p, ORIGIN) > (mate || carrier ? view.W.cull * 0.95 : Math.min(view.W.cull * 0.7, 7 * sc))) continue;
-    tag(p, `${carrier ? '⚑ ' : ''}${r.name} ${'▮'.repeat(Math.max(0, Math.ceil(r.hp / 25)))}`, shownColor(r.team, r.color), `p${id}`, mate || carrier);
+    const bars = Math.max(0, Math.ceil(r.hp / 25));
+    if (r.tagName !== r.name || r.tagBars !== bars || r.tagCar !== carrier) {
+      r.tagName = r.name; r.tagBars = bars; r.tagCar = carrier;
+      r.tagText = `${carrier ? '⚑ ' : ''}${r.name} ${'▮'.repeat(bars)}`; r.tagKey ||= `p${id}`;
+    }
+    tag(p, r.tagText, shownColor(r.team, r.color), r.tagKey, mate || carrier);
   }
   portalTags(view, V, tag);
   // floating signs: the showcase's landmarks, the tutorial's stations

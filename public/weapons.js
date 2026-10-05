@@ -10,9 +10,9 @@
 // relays the rays to everyone else for visuals. Rockets are detonated by their
 // shooter ('boom'); each client then works out its own splash and knockback.
 
-import { ident, mul, pos, solidAt, propNear, TOWER_H } from './geom.js';
+import { ident, mul, mulInto, pos, posInto, solidAt, propNear, TOWER_H } from './geom.js';
 import { ARSENAL, ARSENAL_ORDER, BARREL, HEAD, spreadOffsets, headY } from './shared.js';
-import { gl, Builder, beginPass, draw } from './render.js';
+import { gl, Builder, beginPass, draw, opts as drawOpts } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, loop } from './audio.js';
 import * as fx from './fx.js';
@@ -28,6 +28,10 @@ const BOOM_LIFE = 0.45;
 const SELF_SPLASH = 0.5; // own rockets hurt half as much (rocket jumps)
 const MUZ = [0.05, -0.045, -0.12];  // muzzle offset from the eye, player units
 const LG_RGB = [0.45, 0.65, 1];
+// per-frame scratch (view model, rockets, effects)
+const wT = new Float64Array(16), wO = new Float64Array(16), wF = new Float64Array(16), wP = [0, 0, 0, 0], wQ = [0, 0, 0, 0], wPrev = [0, 0, 0, 0];
+const BOOM_RGB = [1, 0.6, 0.25], SMOKE_RGB = [0.45, 0.43, 0.42], EXH_CORE = [1, 0.95, 0.8], EXH_HALO = [1, 0.45, 0.1];
+const O_GLOW = drawOpts({ glow: 1 }), O_BOOM = drawOpts({ glow: 1 }), O_FLASH = drawOpts({ glow: 1 }), gunTint = [0, 0, 0];
 
 // per-weapon look: gun colour, accent, muzzle z (player units, -z is forward),
 // muzzle-flash colour/size/time, view kick
@@ -297,20 +301,20 @@ function fireRocket(v) {
 // decides when it goes off.
 export function stepRocket(b, dt) {
   const v = getWorld(b.w), sp = v.sp, sc = v.W.scale, wep = ARSENAL.rl;
-  const prev = pos(b.B);
-  b.B = sp.renorm(mul(b.B, sp.trans(2, -wep.speed * sc * dt)));
+  const prev = posInto(wPrev, b.B);
+  b.B = sp.renorm(mulInto(b.B, b.B, sp.transInto(wT, 2, -wep.speed * sc * dt)));
   b.age += dt;
   b.smokeT = (b.smokeT ?? 0) - dt;
   if (b.smokeT <= 0) {
     b.smokeT = 0.018;
-    fx.puff(b.w, pos(mul(b.B, sp.trans(2, 0.08 * sc))), 0.04, [0.45, 0.43, 0.42], 1, 0.5);
+    fx.puff(b.w, posInto(wP, mulInto(wF, b.B, sp.transInto(wT, 2, 0.08 * sc))), 0.04, SMOKE_RGB, 1, 0.5);
   }
   // sampled along the step too, so a fast rocket can't skip through a thin prop
   const n = Math.ceil((wep.speed * dt) / 0.04), bp = pos(b.B);
   let solid = false;
   for (let i = 1; i <= n && !solid; i++) {
-    const q = i === n ? bp : sp.norm(prev.map((x, k) => x + ((bp[k] - x) * i) / n));
-    solid = solidAt(sp, v.T, q, sc);
+    for (let k = 0; k < 4; k++) wQ[k] = prev[k] + ((bp[k] - prev[k]) * i) / n;
+    solid = solidAt(sp, v.T, i === n ? bp : sp.normInto(wQ, wQ), sc);
   }
   if (b.owner !== G.myId) { if (solid) b.dead = true; return; }
   const near = (c, r) => sp.dist(bp, c) < r + 0.06 * sc;
@@ -400,7 +404,7 @@ export function updateWeapons(dt) {
   punchT = Math.max(0, punchT - dt);
   flashT -= dt;
   glowT += dt;
-  const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, p = pos(me.M);
+  const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, p = posInto(wP, me.M);
   // the lightning beam follows the gun every frame; the crackle loops while it's
   // live (each 50 ms tick refreshes it, so it dies right after the trigger is let go)
   lgT = me.wep === 'lg' && !me.dead ? lgT - dt : 0;
@@ -412,15 +416,17 @@ export function updateWeapons(dt) {
   loop('lg', lgT > 0);
   // walk bob: how fast the feet are moving along the floor (ignores portal jumps)
   const speed = lastPos && lastPos.w === me.w && dt > 0 ? sp.dist(lastPos.p, p) / sc / dt : 0;
-  lastPos = { w: me.w, p };
+  lastPos ||= { w: null, p: [0, 0, 0, 0] };
+  lastPos.w = me.w; for (let i = 0; i < 4; i++) lastPos.p[i] = p[i];
   const moving = speed > 0.3 && speed < 5 && me.ground && !me.dead ? 1 : 0;
   walk += (moving - walk) * Math.min(1, dt * 8);
   bobPh += dt * 9.5 * walk;
   const k = Math.exp(-dt * 7);
   swayX *= k; swayY *= k;
   swapT = Math.max(0, swapT - dt);
-  for (const b of booms) b.age += dt;
-  booms = booms.filter((b) => b.age < BOOM_LIFE);
+  let nb = 0;
+  for (const b of booms) { b.age += dt; if (b.age < BOOM_LIFE) booms[nb++] = b; }
+  booms.length = nb;
   fx.updateFx(dt);
 }
 
@@ -564,19 +570,24 @@ export function drawWeaponFx(v) {
   for (const b of booms) {
     if (b.w !== v.key) continue;
     const f = b.age / BOOM_LIFE, shell = m.shells[Math.min(m.shells.length - 1, Math.floor(f * 1.6 * m.shells.length))];
-    draw(shell, b.M, [1, 0.6, 0.25], { glow: 1, alpha: 0.45 * (1 - f) });
+    O_BOOM.alpha = 0.45 * (1 - f);
+    draw(shell, b.M, BOOM_RGB, O_BOOM);
   }
   gl.depthMask(true);
   gl.disable(gl.BLEND);
-  fx.drawFx(v, (e) => {
-    // rocket exhaust: a hot core and a flickering orange halo behind each rocket
-    for (const b of G.bullets) {
-      if (b.w !== v.key || b.wep !== 'rl') continue;
-      const tail = pos(mul(b.B, sp.trans(2, 0.1 * sc)));
-      e.blob(e.glow, tail, 0.03 * sc, [1, 0.95, 0.8], 1);
-      e.blob(e.glow, tail, (0.07 + 0.03 * Math.random()) * sc, [1, 0.45, 0.1], 0.7, Math.random() * TAU);
-    }
-  });
+  exhV = v;
+  fx.drawFx(v, exhaust);
+}
+// rocket exhaust: a hot core and a flickering orange halo behind each rocket
+let exhV = null;
+function exhaust(e) {
+  const v = exhV, sp = v.sp, sc = v.W.scale;
+  for (const b of G.bullets) {
+    if (b.w !== v.key || b.wep !== 'rl') continue;
+    const tail = posInto(wP, mulInto(wF, b.B, sp.transInto(wT, 2, 0.1 * sc)));
+    e.blob(e.glow, tail, 0.03 * sc, EXH_CORE, 1);
+    e.blob(e.glow, tail, (0.07 + 0.03 * Math.random()) * sc, EXH_HALO, 0.7, Math.random() * TAU);
+  }
 }
 
 // First-person gun (camera space, over a cleared depth buffer) and the weapon bar.
@@ -605,16 +616,22 @@ export function drawWeapons() {
   // kill punch: snaps back and down at once, then eases home
   const pu = (punchT / PUNCH_T) ** 2;
   const x = HOLD.x + bx - swayX * 0.008, y = HOLD.y + by + swayY * 0.006 - 0.1 * swapT / SWITCH_T - 0.012 * pu, z = HOLD.z + 0.03 * k + 0.035 * pu;
-  const O = mul(mul(mul(mul(sp.trans(0, x * sc), sp.trans(1, y * sc)), sp.trans(2, z * sc)),
-    sp.rot(0, 2, HOLD.yaw + swayX * 0.06 + bx * 2 - 0.08 * pu)), sp.rot(1, 2, 0.16 * k - swayY * 0.05 + 0.22 * pu));
+  const O = sp.transInto(wO, 0, x * sc);
+  mulInto(O, O, sp.transInto(wT, 1, y * sc));
+  mulInto(O, O, sp.transInto(wT, 2, z * sc));
+  mulInto(O, O, sp.rotInto(wT, 0, 2, HOLD.yaw + swayX * 0.06 + bx * 2 - 0.08 * pu));
+  mulInto(O, O, sp.rotInto(wT, 1, 2, 0.16 * k - swayY * 0.05 + 0.22 * pu));
   const gm = m.guns[me.wep], pulse = 0.8 + 0.2 * Math.sin(glowT * 3) + 0.6 * k + (lgT > 0 ? 0.5 * Math.random() : 0);
   draw(gm.body, O, WHITE);
-  draw(gm.glow, O, [pulse, pulse, pulse], { glow: 1 });
+  gunTint[0] = gunTint[1] = gunTint[2] = pulse;
+  draw(gm.glow, O, gunTint, O_GLOW);
   if (flashT > 0 || lgT > 0) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     const al = lgT > 0 ? 0.5 + 0.4 * Math.random() : Math.min(1, flashT / (look.ft * 0.6));
-    draw(m.flash[me.wep], mul(mul(O, sp.trans(2, -look.tip * GS * sc)), sp.rot(0, 1, Math.random() * TAU)), look.fx, { glow: 1, alpha: al });
+    mulInto(wF, O, sp.transInto(wT, 2, -look.tip * GS * sc));
+    O_FLASH.alpha = al;
+    draw(m.flash[me.wep], mulInto(wF, wF, sp.rotInto(wT, 0, 1, Math.random() * TAU)), look.fx, O_FLASH);
     gl.disable(gl.BLEND);
   }
 }
