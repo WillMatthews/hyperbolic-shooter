@@ -29,20 +29,25 @@ function give(p, kind) {
 
 export function createPickups(worlds) {
   const readyAt = Object.fromEntries(Object.values(worlds).map((W) => [W.key, W.layout.pickups.map(() => 0)]));
-  let decayT = 0;
+  let decayT = 0, on = true;
   return {
+    // a new match: every item up, or (instagib, items off) none at all
+    reset(enabled) {
+      on = enabled;
+      for (const r of Object.values(readyAt)) r.fill(0);
+    },
     // {worldKey: [available, …]} for the snapshot
     snapshot() {
       const now = Date.now();
-      return Object.fromEntries(Object.entries(readyAt).map(([k, r]) => [k, r.map((t) => t <= now)]));
+      return Object.fromEntries(Object.entries(readyAt).map(([k, r]) => [k, r.map((t) => on && t <= now)]));
     },
-    up: (w, id) => readyAt[w]?.[id] <= Date.now(),
+    up: (w, id) => on && readyAt[w]?.[id] <= Date.now(),
     // Give p item `id` in its world if it is up, close enough and of use to p.
     // slack (player units) absorbs the lag between a client's report and its last 's'.
     // Returns the item kind, or null.
     take(p, id, slack = 0) {
       const W = worlds[p.w], site = W?.layout.pickups[id], r = readyAt[p.w];
-      if (!site || !p.m || p.dead || r[id] > Date.now() || !useful(p, site.kind)) return null;
+      if (!on || !site || !p.m || p.dead || r[id] > Date.now() || !useful(p, site.kind)) return null;
       if (W.sp.dist(pos(p.m), pos(site.M)) > (PICKUP.radius + slack) * W.world.scale) return null;
       give(p, site.kind);
       r[id] = Date.now() + ITEMS[site.kind].respawn * 1000;

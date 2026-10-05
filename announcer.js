@@ -75,6 +75,8 @@ export function createAnnouncer({ players, send, broadcast, feed }) {
 
   return {
     kill,
+    // a new match: first blood again, streaks and the lead forgotten
+    reset() { bloodied = false; st.clear(); leader = null; },
     // forget a player; a match with no humans left starts over (first blood again)
     leave(p) {
       st.delete(p.id);
