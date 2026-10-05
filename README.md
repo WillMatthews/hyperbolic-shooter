@@ -7,13 +7,41 @@ npm install
 npm start          # http://localhost:8080 (PORT=… to change); LAN URLs are printed
 ```
 
-Three rooms, one per geometry:
+Six worlds, linked in a ring by see-through portals (`RING` in `public/shared.js`: E → H7 → H → H4 → S1 → S → E):
 
 | World | K | Floor tiling | What you notice |
 |---|---|---|---|
+| **Heptagon Gardens** (H7) | −1 | {7,3} heptagons | the showcase: Escher's Circle Limit to walk in (see below) |
 | Hyperbolic | −1 | {5,4} pentagons | horizon bends down into a bowl, space grows exponentially, bullets drift upward |
 | Euclidean | 0 | {4,4} squares | baseline |
 | Spherical | +1 | {5,3} dodecahedron | the floor wraps up into the sky; you can see your own back; bullets circle the universe and can hit you |
+
+Deep Hyperbolic (H4, {8,4}, K −4) and Tiny Planet (S1, a {4,3} cube, K +4) are the same geometries at four times the curvature.
+
+### Heptagon Gardens
+
+The "wow" world (`public/garden.js`): the classic hyperbolic picture, heptagons three to a corner, in seven jewel colours (`rainbow`: a proper greedy colouring that starts each tile on a different colour, so all seven are used), a night-garden sky and ambience. No random towers and no corner pillars (its corners are only 0.57 apart). Its landmarks are fixed geometry, placed in `layout()` right after the portals; items, pads, spawns and random props keep off them (`busy` tiles, keep-out circles), and they are ordinary props for collision, hitscan, bots and the minimap.
+
+- **The plaza** (centre tile): a {7/3} heptagram on the floor and two signs.
+- **Rings of spires** at radii 1.4, 2.4 and 3.3, each spaced 1.8 apart round its circle: 7, 19 and 47 places (on a flat floor 5, 8 and 12) — the circumference 2π·sinh r grows exponentially. Gold, cyan and magenta crowns. A spire that would stand in a portal approach, an avenue or the triangle is left out and its spot marked by a ring on the floor (7/7, 13/19, 46/47 stand).
+- **Geodesic Avenue and Parallel Row**: two lines of lamp-posts on glowing stripes, both perpendicular to one radial line and 0.55 apart there — ultraparallel geodesics. Both dead straight (stand on one: its lamps line up to the horizon) yet they drift apart both ways: 2.6 apart at the ends. Signs give the separations.
+- **The triangle**: three stone beams on obelisks along the sides of a geodesic triangle (circumradius 1.3), stripes on the floor under them. Its angles are signed at the corners: 33° + 33° + 33° = 98°.
+
+176 tiles (like H), 171 props (66 spires, 20 lamps, 3 obelisks, 3 beams, the rest the usual crates, walls, barrels and two clusters). `node tools/ring-test.mjs` checks every world's layout, crosses every portal of the ring with pmove both ways (and back), and walks a botnav-following walker from every H7 spawn to both its portals and from the neighbours through H7 and out the other side.
+
+## Tutorial
+
+**Tutorial** on the menu (or `?tutorial` in the URL): a solo "learn the space" run in the real worlds, entirely client-side (`public/tutorial.js`; no server match, nothing is sent, so it works without entering the lobby). You get every gun, ammo stays topped up, items are taken and respawn locally (4 s), damage (your own rockets) is local, never below 1 hp. A checklist in the HUD and floating signs in the world; `T` takes you to the next station; `Esc` pauses (resume / leave). Seven stations, ticked off as you do them:
+
+1. **Move** — bunny-hop/strafe-jump to 450 ups (the speedometer is on).
+2. **Weapons** — five orange target dummies (dummy remotes: hit markers, flinch, damage numbers); hit one with each gun.
+3. **Items** — take any item (the red armour is just behind the start).
+4. **Rocket jump** — get onto the platform with its ramps removed (a rocket knock, then standing on a deck).
+5. **Portal** — walk through the arch to Heptagon Gardens.
+6. **Triangle** — touch all three obelisks; the corners show their angles.
+7. **Round the world** — on the Tiny Planet walk straight (little turning) and arrive back where you started (a spot whose great circle misses scenery and portals is chosen for the warp).
+
+The E stations are cleared of props for the tutorial (client-side only, restored after). Finishing all opens a **Ready** panel in the menu: **Join a match** enters the lobby and readies up (or joins a running match). A match starting while you're in the tutorial with the lobby open pulls you out of it and into the match.
 
 ## Weapons
 
@@ -89,7 +117,7 @@ You spawn Quake 3 style with the **machinegun and 100 bullets**, nothing else; e
 
 Cover and verticality without shrinking the arenas: every world has crates (single, and stacks of three), low metal walls, explosive barrels, and multi-level clusters — concrete platforms on four legs (0.45 units high, 0.39 of headroom underneath, so you can walk under them), ramps (≤ 33°) up to them, and steel bridges with side rails spanning two platforms on neighbouring tiles. Counts: H 183 props (8 platforms, 2 bridges, 7 ramps), H4 108, E 133, S 18, S1 5 (a platform, a crate, a wall, two barrels).
 
-- **Generation** (`makeProps` in `public/shared.js`, part of `layout()`): seeded per world (Fisher-Yates, never `sort` with a random comparator, which differs between JS engines), so server, clients and bots agree; the server sends a fingerprint in `welcome` and the client warns in the console on a mismatch. Clusters sit on tile centres in the inner rings; small props are scattered 1–2 per tile. Everything keeps clear of spawn points, portal approaches, jump pads and their landing zones, item sites, the CTF flag stand, pillars, towers and the arena wall (spawn points and items may sit under a deck; ramps may start beside a spawn point).
+- **Generation** (`makeProps` in `public/shared.js`, part of `layout()`; Heptagon Gardens' landmarks are passed in first as fixed props): seeded per world (Fisher-Yates, never `sort` with a random comparator, which differs between JS engines), so server, clients and bots agree; the server sends a fingerprint in `welcome` and the client warns in the console on a mismatch. Clusters sit on tile centres in the inner rings; small props are scattered 1–2 per tile. Everything keeps clear of spawn points, portal approaches, jump pads and their landing zones, item sites, the CTF flag stand, pillars, towers and the arena wall (spawn points and items may sit under a deck; ramps may start beside a spawn point).
 - **Model**: `{id, kind, M, dims, parts, group}` — `M` a floor frame, `dims` [x, height, z] in player units, `parts` the solids, modelled in the frame's Fermi coordinates like towers and pillars: boxes whose top may slope linearly (ramps), or upright cylinders (barrels). Local y is the true height above the floor, so a flat top in curved space is the equidistant surface you stand on, and the drawn deck is the collision deck.
 - **Collision** (`geom.js`): `attachProps` buckets props per tile (anything that can touch a point whose nearest tile is that one), `solidAt` treats prop parts as solid (so hitscan, rockets — sampled along each step so they can't skip a thin prop — bot line of sight, label occlusion and the death cam all see them), `walkable(…, y)` blocks walking into a prop's side, `propSpan`/`groundHeight` give the ground, ceiling and blocking at a point, `propNear` finds the prop a ray ended on. Bridge rails and girders are visual only: you can fall off a bridge.
 - **Look**: wooden crates with dark framing and braces, ribbed steel walls with a hazard kick-stripe, concrete platforms with hazard-striped edges, ridged ramps, steel bridges with railings, red barrels with a black-and-yellow band. Drawn with `draw(…, {mat})` hints (`crate`, `metal`, `concrete`, `hazard`) for the shader's material system. Faint footprints on the minimap (decks brighter, barrels as red dots).
@@ -115,7 +143,7 @@ Dead (after the death cam) or spectating: click / `Space` next player, `V` free-
 
 ## Lobby and match flow
 
-After entering a name you land in the **lobby**: players with ready ticks (♛ = host), a colour picker (colours are unique), the match settings, a chat box, the five worlds as start-world cards, and **READY**. The first human in is the host and the only one who can change settings, press **Start now** or kick bots; when the host leaves, the longest-connected human takes over. An empty server resets the settings.
+After entering a name you land in the **lobby**: players with ready ticks (♛ = host), a colour picker (colours are unique), the match settings, a chat box, the six worlds as start-world cards, **READY** and **Tutorial**. The first human in is the host and the only one who can change settings, press **Start now** or kick bots; when the host leaves, the longest-connected human takes over. An empty server resets the settings.
 
 | Setting | Default | |
 |---|---|---|
@@ -147,7 +175,7 @@ The match (`match.js`) runs **lobby → countdown → live → intermission → 
 
 The flag is **carried through portals**: it belongs to its carrier, so it goes wherever they go — into another geometry and out again — and is drawn on their back (glowing, with a beacon column) in whatever world they are in, through portal views too. Snapshots carry `fg: [{t, s: home|carried|dropped, w, c?, m?, r?}]` and `tsc: [red, blue]`. The HUD shows each flag's status (home / taken by X / dropped and the return countdown), the minimap marks stands, flags and carriers, and a **compass** arrow under the scores points at your objective (the enemy flag; your stand when carrying; your flag when it is away — return it or hunt its carrier; an escort when a teammate carries). When the objective is in another world the arrow points at the portal that leads that way round the ring (`slotToward` in `shared.js`, which the bots use too) and says how many worlds away it is.
 
-**Bots in CTF**: the lowest-id third of each side defend (patrol within 1.2 units of their stand), the rest attack: route through portals to wherever the enemy flag is (`botnav.js` portal routing, then `pointNav`, a tile-by-tile route to a point in the same world), grab it and route home. When their own flag is away, defenders and half the attackers hunt it — the carrier, across portals, preferred as a target — or return it. Balancing, roaming and chase trips are off in CTF. Bots never target teammates. `tools/ctf-bots.mjs` soaks a bot match; `tools/teams-test.mjs` checks the rules over the wire (team picks, friendly fire, the TDM limit, taking, carrying S → E → H, capturing, capture blocked while your own flag is away, drop on death, defender return, the 30 s auto-return, auto-balance of a late joiner).
+**Bots in CTF**: the lowest-id third of each side defend (patrol within 1.2 units of their stand), the rest attack: route through portals to wherever the enemy flag is (`botnav.js` portal routing, then `pointNav`, a tile-by-tile route to a point in the same world), grab it and route home. When their own flag is away, defenders and half the attackers hunt it — the carrier, across portals, preferred as a target — or return it. Balancing, roaming and chase trips are off in CTF. Bots never target teammates. `tools/ctf-bots.mjs` soaks a bot match; `tools/teams-test.mjs` checks the rules over the wire (team picks, friendly fire, the TDM limit, taking, carrying the flag through scripted world changes, capturing, capture blocked while your own flag is away, drop on death, defender return, the 30 s auto-return, auto-balance of a late joiner).
 
 **Instagib**: railgun only with infinite slugs, a 1.1 s rail cooldown, any rail hit from another player kills (armour or not), no items; the server rejects every other weapon.
 
@@ -294,5 +322,5 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 Everything except the announcer is synthesised in `public/audio.js` (no asset files): filtered noise bursts plus a pitched body per weapon, a low boom with a sub thump for rockets, a resonant zap for the railgun, a looping crackle while the lightning gun is held, Q3-style hit beeps pitched by damage and a kill chime, soft UI blips. All sounds go through a master gain (`setVolume`) and a compressor, with a short feedback-delay room. The AudioContext is only created on the first click or key press.
 
 - **Spatial**: world-positioned sounds (shots, explosions, pickups taken by others, portal whooshes) pan by their camera-space direction and fade with geodesic distance. The falloff follows the area of the wavefront sphere: intensity ∝ 1/sinh²d in hyperbolic space (exponential; distant fights go quiet fast), 1/d² in euclidean, 1/sin²d in spherical, where a sound gets *louder* again near its antipode because it refocuses there, like light. Clamped to 1 near the source, with a 0.03 floor.
-- **Ambience**: a per-world bed of detuned oscillators and filtered noise (eerie in H/H4, airy in E, warm in S/S1), crossfaded over 1.5 s on every world change.
+- **Ambience**: a per-world bed of detuned oscillators and filtered noise (eerie in H/H4, airy in E, warm in S/S1, an open fifth with leaves in the wind in H7), crossfaded over 1.5 s on every world change.
 - **Movement**: footstep ticks whose rate follows walking speed, and a landing thud scaled by fall speed.

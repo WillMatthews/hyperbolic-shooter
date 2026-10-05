@@ -1,12 +1,14 @@
 // A world's static content: geometry, tiling, layout and GPU meshes.
 // One WorldView per geometry, built lazily and cached (portals need several).
 
-import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos } from './geom.js';
+import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos, ident } from './geom.js';
+import { GARDEN } from './garden.js';
 import { layout, PLAYER, PICKUP, PORTAL, ITEMS, BARREL } from './shared.js';
 import { Builder, draw, R, gl } from './render.js';
 
 const WHITE = [1, 1, 1];
 const dim = new Map(); // flag colours, dimmed for the glowing cloth
+const IDENT = ident();
 const STONE = [0.42, 0.38, 0.48];
 
 // A portal's signature colour: the destination's sky if it is bright enough,
@@ -247,15 +249,43 @@ export class WorldView {
       }
     }
 
-    // props: one mesh per distinct shape; footprint outlines for the minimap
+    // props: one mesh per distinct shape (plus a glow mesh for landmarks);
+    // footprint outlines for the minimap (a dot for barrels and slim landmarks)
     const propMesh = new Map();
     for (const P of this.L.props) {
       const k = `${P.kind}:${P.dims.join(',')}:${P.variant || ''}`;
       if (!propMesh.has(k)) propMesh.set(k, buildProp(sp, sc, P));
-      P.mesh = propMesh.get(k);
+      ({ mesh: P.mesh, glow: P.glow } = propMesh.get(k));
       P.mat = MAT[P.kind];
+      P.glowRGB = markRGB(P);
+      if (P.kind === 'spire' || P.kind === 'lamp' || P.kind === 'obelisk') P.dot = `rgb(${P.glowRGB.map((x) => Math.round(x * 255)).join(',')})`;
       const [w, , d] = P.dims;
-      P.outline = P.kind === 'barrel' ? [pos(P.M)] : [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => pos(mul(P.M, sp.transl([(a * w * sc) / 2, 0, (b * d * sc) / 2]))));
+      P.outline = P.kind === 'barrel' || P.dot ? [pos(P.M)] : [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => pos(mul(P.M, sp.transl([(a * w * sc) / 2, 0, (b * d * sc) / 2]))));
+    }
+
+    // decor (the showcase's floor stripes and discs): baked in world
+    // coordinates, one glowing mesh per colour; stripes also as minimap polylines
+    const decor = new Map();
+    for (const D of this.L.decor || []) {
+      const key = D.rgb.join(','), b = decor.get(key)?.b || new Builder(sp);
+      if (!decor.has(key)) decor.set(key, { b, rgb: D.rgb.map((x) => x * 0.75) });
+      const P = (x, z) => sp.apply(D.M, sp.fermi(x, 0.007 * sc, z));
+      const quad = (a, b2, c, d2) => { for (const q of [a, b2, c, a, c, d2]) b.push(q, WHITE, 1); };
+      if (D.kind === 'stripe') {
+        const n = Math.max(1, Math.ceil(D.len / (0.15 * sc))), w = D.w / 2;
+        D.pts = [];
+        for (let i = 0; i < n; i++) {
+          const x0 = (D.len * i) / n, x1 = (D.len * (i + 1)) / n;
+          quad(P(x0, -w), P(x1, -w), P(x1, w), P(x0, w));
+        }
+        for (let i = 0; i <= 8; i++) D.pts.push(P((D.len * i) / 8, 0));
+      } else {
+        const N = 18;
+        for (let i = 0; i < N; i++) {
+          const a = (i / N) * 2 * Math.PI, c = ((i + 1) / N) * 2 * Math.PI, Q = (r, t) => P(r * Math.cos(t), r * Math.sin(t));
+          quad(Q(D.r * 0.72, a), Q(D.r, a), Q(D.r, c), Q(D.r * 0.72, c));
+        }
+      }
     }
 
     return {
@@ -265,6 +295,7 @@ export class WorldView {
       jacket: jacket.mesh(), ammo: ammo.mesh(), ammoGlow: ammoGlow.mesh(), base: base.mesh(),
       arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),
+      decor: [...decor.values()].map(({ b, rgb }) => ({ mesh: b.mesh(), rgb })),
     };
   }
 
@@ -276,7 +307,8 @@ export class WorldView {
       draw(meshes.tile, t.M, W.palette[t.color], { lines: 1, cull: cull && T.r, mat: 'floor', ao: { wall: t.wallMask, tower: t.tower } });
       if (t.wallMask) draw(meshes.walls.get(t.wallMask), t.M, WHITE, { cull: cull && T.r, mat: 'stone' });
     }
-    for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull, mat: 'metal' });
+    if (T.pillars) for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull, mat: 'metal' });
+    for (const d of meshes.decor) draw(d.mesh, IDENT, d.rgb, { glow: 1 });
     for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2, mat: 'metal' });
     for (const m of meshes.towers) draw(meshes.towerGlow, m, this.accent, { cull: cull * 2, glow: 1 });
     const g = 0.75 + 0.25 * Math.sin(performance.now() / 160);
@@ -298,6 +330,7 @@ export class WorldView {
         else M = mul(M, sp.trans(1, -((1 - e) ** 2) * BARREL.h * sc));
       }
       draw(P.mesh, M, WHITE, { cull: P.rad + 0.1 * sc, mat: P.mat });
+      if (P.glow) draw(P.glow, M, P.glowRGB, { cull: P.rad + 0.1 * sc, glow: 1 });
     }
   }
 
@@ -355,7 +388,9 @@ export class WorldView {
 // deck drawn at height h is the surface you stand on. opts.mat is a material
 // hint for the shader (ignored where there is no material system).
 
-const MAT = { box: 'crate', wall: 'metal', platform: 'concrete', ramp: 'concrete', bridge: 'metal', barrel: 'hazard' };
+const MAT = { box: 'crate', wall: 'metal', platform: 'concrete', ramp: 'concrete', bridge: 'metal', barrel: 'hazard', spire: 'metal', lamp: 'metal', obelisk: 'stone', beam: 'stone' };
+// a landmark's glow colour: its ring, avenue or the triangle's
+const markRGB = (P) => (P.kind === 'spire' ? GARDEN.rings[+P.variant.slice(1)].rgb : P.kind === 'lamp' ? GARDEN.avenues.rgb[+P.variant.slice(1)] : GARDEN.tri.rgb);
 const WOOD = [0.66, 0.47, 0.27], WOOD_D = [0.42, 0.28, 0.15], STEEL = [0.56, 0.6, 0.66], STEEL_D = [0.32, 0.34, 0.4];
 const CONC = [0.72, 0.7, 0.66], CONC_D = [0.5, 0.48, 0.45], HAZ = [1, 0.78, 0.15], RED = [0.78, 0.13, 0.1];
 
@@ -379,9 +414,34 @@ function crate(b, sc, x0, x1, y0, y1, z0, z1) {
   }
 }
 
+// {mesh, glow}: glow (unlit, tinted per prop) only for the showcase's landmarks
 function buildProp(sp, sc, P) {
-  const b = new Builder(sp, sc), [w, h, d] = P.dims, x = w / 2, z = d / 2;
+  const b = new Builder(sp, sc), g = new Builder(sp, sc), [w, h, d] = P.dims, x = w / 2, z = d / 2, U = { unlit: true };
   switch (P.kind) {
+    case 'spire': // plinth, slim shaft with a glowing collar, glowing crown and finial
+      b.box(-0.1, 0.1, 0, 0.08, -0.1, 0.1, [0.5, 0.48, 0.56], 2);
+      b.box(-0.052, 0.052, 0.08, h - 0.15, -0.052, 0.052, [0.84, 0.86, 0.92], 6);
+      g.box(-0.058, 0.058, 0.55, 0.58, -0.058, 0.058, WHITE, 1, U);
+      g.box(-0.075, 0.075, h - 0.15, h - 0.04, -0.075, 0.075, WHITE, 2, U);
+      g.box(-0.018, 0.018, h - 0.04, h, -0.018, 0.018, WHITE, 1, U);
+      return { mesh: b.mesh(), glow: g.mesh() };
+    case 'lamp': // a dark post and a glowing lantern
+      b.box(-0.032, 0.032, 0, 0.05, -0.032, 0.032, [0.22, 0.24, 0.27]);
+      b.box(-0.013, 0.013, 0.05, h - 0.08, -0.013, 0.013, [0.25, 0.27, 0.3], 3);
+      b.box(-0.046, 0.046, h - 0.02, h, -0.046, 0.046, [0.22, 0.24, 0.27]);
+      g.box(-0.038, 0.038, h - 0.08, h - 0.02, -0.038, 0.038, WHITE, 1, U);
+      return { mesh: b.mesh(), glow: g.mesh() };
+    case 'obelisk': // tapering stone with a glowing cap
+      b.box(-x, x, 0, 0.6, -z, z, [0.8, 0.76, 0.7], 3);
+      b.box(-x * 0.78, x * 0.78, 0.6, h - 0.1, -z * 0.78, z * 0.78, [0.8, 0.76, 0.7], 2);
+      g.box(-x * 0.6, x * 0.6, h - 0.1, h, -z * 0.6, z * 0.6, WHITE, 1, U);
+      return { mesh: b.mesh(), glow: g.mesh() };
+    case 'beam': { // a stone lintel along the side's geodesic, a glowing seam underneath
+      const n = Math.max(2, Math.ceil(w * 6)), a = P.parts[0];
+      b.box(-x, x, a.y0, a.ya, -z, z, [0.78, 0.74, 0.68], n);
+      g.box(-x, x, a.y0 - 0.008, a.y0, -0.02, 0.02, WHITE, n, U);
+      return { mesh: b.mesh(), glow: g.mesh() };
+    }
     case 'box':
       for (const a of P.parts) crate(b, sc, a.x0, a.x1, a.y0, a.ya, a.z0, a.z1);
       break;
@@ -447,7 +507,7 @@ function buildProp(sp, sc, P) {
       break;
     }
   }
-  return b.mesh();
+  return { mesh: b.mesh(), glow: null };
 }
 
 // an item's signature colour (base glow, armour tint, minimap)

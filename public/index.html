@@ -218,6 +218,25 @@
   .p1 .pb { height: 110px; } .p2 .pb { height: 78px; background: linear-gradient(#e6e6f0, #8a8aa0); } .p3 .pb { height: 56px; background: linear-gradient(#e09a5a, #8a5020); }
   #inter-table { overflow-x: auto; text-align: left; background: #ffffff0a; border: 1px solid #fff2; border-radius: 10px; padding: 10px 12px; }
   @media (max-width: 520px) { #countdown { font-size: 56px; } #inter-title { font-size: 28px; } }
+
+  /* tutorial */
+  #tut { top: 40px; left: 16px; width: min(340px, calc(100vw - 230px)); background: var(--panel); border: 1px solid #fff2; border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+  #tut[hidden] { display: none; }
+  #tut > b { color: var(--gold); letter-spacing: 0.1em; font-size: 12px; }
+  #tut ol { list-style: none; margin: 6px 0; padding: 0; }
+  #tut li { color: var(--dim); padding: 1px 0; }
+  #tut li.ok { color: #7dff6b; }
+  #tut li.cur { color: var(--ink); font-weight: bold; }
+  #tut li small { font-weight: normal; color: var(--dim); margin-left: 6px; }
+  #tut li small b { color: #7dff6b; font-weight: normal; }
+  #tut-how { color: var(--ink); border-top: 1px solid #fff2; padding-top: 6px; }
+  #tut small.keys { display: block; color: var(--dim); margin-top: 6px; font-size: 11px; }
+  #tut-menu { background: #ffc23d14; border: 1px solid #ffc23d66; border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }
+  #tut-menu[hidden] { display: none; }
+  #tut-menu h2 { margin: 0 0 4px; color: var(--gold); letter-spacing: 0.08em; }
+  #tut-menu p { margin: 0 0 10px; color: var(--dim); }
+  #tut-menu .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  body.tut .tut-go { display: none; }
 </style>
 </head>
 <body>
@@ -244,15 +263,18 @@
 <div class="hud" id="countdown"></div>
 <div class="hud" id="spectating"></div>
 <div class="hud" id="clickhint">click to play</div>
+<div class="hud" id="tut" hidden><b>LEARN THE SPACE</b><ol id="tut-list"></ol><div id="tut-how"></div><small class="keys">T: take me to the next station · Esc: menu</small></div>
 <div id="tags"></div>
 
 <div id="menu">
   <div class="box">
     <h1>HYPO</h1>
     <div class="sub">a multiplayer shooter in non-euclidean space</div>
+    <div id="tut-menu" hidden></div>
     <div class="enter-row">
       <div><label for="name">your name</label><input id="name" maxlength="16" placeholder="anon"></div>
       <button id="enter">Enter the lobby ▸</button>
+      <button class="tut-go">Tutorial: learn the space</button>
     </div>
     <div id="lobby">
       <div id="me-line">playing as <b id="me-name"></b></div>
@@ -270,6 +292,7 @@
         <button id="ready">READY</button>
         <button id="lb-start">Start now</button>
         <label><input type="checkbox" id="sitout"> sit this one out (spectate)</label>
+        <button class="tut-go">Tutorial</button>
       </div>
     </div>
     <details class="opts"><summary>settings</summary><div id="settings"></div></details>

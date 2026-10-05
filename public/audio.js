@@ -297,9 +297,10 @@ export function feet(moved, y, vy) {
 
 // ---------------------------------------------------------------- ambience
 
-// Per-world beds: detuned oscillators + filtered noise. Eerie (H), airy (E), warm (S).
+// Per-world beds: detuned oscillators + filtered noise. Eerie (H), airy (E), warm (S), a night garden (H7).
 const BEDS = {
   H: { osc: [['sine', 55, 0.3], ['sine', 77.8, 0.2], ['triangle', 110.6, 0.07]], noise: ['bandpass', 420, 7, 0.35], lfo: 0.07, cut: 900 },
+  H7: { osc: [['sine', 65.4, 0.24], ['sine', 98.2, 0.16], ['triangle', 130.6, 0.05]], noise: ['bandpass', 900, 4, 0.24], lfo: 0.06, cut: 1400 }, // open fifth, leaves in the wind
   H4: { osc: [['sine', 41.2, 0.3], ['sine', 58.3, 0.22], ['sine', 87.9, 0.1]], noise: ['bandpass', 300, 9, 0.4], lfo: 0.05, cut: 700 },
   E: { osc: [['triangle', 220, 0.06], ['sine', 330.5, 0.05], ['sine', 440.8, 0.03]], noise: ['highpass', 2800, 0.5, 0.12], lfo: 0.11, cut: 5000 },
   S: { osc: [['sawtooth', 110, 0.07], ['sawtooth', 110.7, 0.07], ['sine', 55, 0.22]], noise: ['lowpass', 320, 0.7, 0.3], lfo: 0.09, cut: 520 },

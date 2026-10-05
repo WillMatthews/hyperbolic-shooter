@@ -7,6 +7,17 @@
 //   K = +1  spherical:  unit 3-sphere,      x² + y² + z² + w² = 1
 
 export const WORLDS = {
+  // the showcase: {7,3}, the Circle Limit tiling, with landmarks (garden.js)
+  // instead of random towers and corner pillars (its corners are 0.57 apart)
+  H7: {
+    key: 'H7', name: 'Heptagon Gardens', K: -1, p: 7, q: 3, arenaR: 4.1, scale: 1,
+    fog: 0.2, depthMax: 12, cull: 7.5, aggro: 6, mapR: 4.2,
+    sky: [0.12, 0.24, 0.22],
+    zenith: [0.02, 0.06, 0.08], ground: [0.05, 0.1, 0.08],
+    palette: [[0.35, 0.8, 0.62], [0.88, 0.4, 0.34], [0.95, 0.68, 0.32], [0.92, 0.86, 0.5], [0.34, 0.66, 0.8], [0.45, 0.5, 0.88], [0.7, 0.48, 0.85]],
+    garden: true, towers: false, pillars: false, rainbow: true,
+    blurb: 'Heptagons, three to a corner: Escher\'s Circle Limit you can walk in. Rings of towers that multiply, avenues that never meet, a triangle whose angles don\'t add up.',
+  },
   H: {
     key: 'H', name: 'Hyperbolic', K: -1, p: 5, q: 4, arenaR: 4.6, scale: 1,
     fog: 0.26, depthMax: 12, cull: 7.5, aggro: 6, mapR: 4.2,
@@ -285,16 +296,24 @@ export function buildTiling(world) {
     }
   }
 
-  // greedy colouring
-  for (const t of tiles) {
+  // greedy colouring (rainbow: each tile starts its search at a different
+  // colour, so every palette colour is used, mosaic-like)
+  const nc = world.palette.length;
+  tiles.forEach((t, i) => {
     const used = new Set(t.nb.filter((j) => j >= 0 && tiles[j].color !== undefined).map((j) => tiles[j].color));
+    if (world.rainbow) {
+      let c = (i * 3) % nc, k = 0;
+      while (used.has(c) && k++ < nc) c = (c + 1) % nc;
+      t.color = c;
+      return;
+    }
     let c = 0;
     while (used.has(c)) c++;
-    t.color = c % world.palette.length;
-  }
+    t.color = c % nc;
+  });
 
   // tall landmarks on a sprinkling of tiles (never the spawn-safe tile 0)
-  tiles.forEach((t, i) => { t.tower = i > 0 && ((i * 2654435761) % 7 === 3 || (world.key === 'S' && i === 6)); });
+  tiles.forEach((t, i) => { t.tower = world.towers !== false && i > 0 && ((i * 2654435761) % 7 === 3 || (world.key === 'S' && i === 6)); });
 
   // unique tile corners (pillar sites)
   const corners = [];
@@ -309,7 +328,7 @@ export function buildTiling(world) {
     }
   }
 
-  return { tiles, corners, steps, localVerts, h, r, p };
+  return { tiles, corners, steps, localVerts, h, r, p, pillars: world.pillars !== false };
 }
 
 // Is a floor point inside the arena (i.e. on some tile we built)?
@@ -334,7 +353,7 @@ export function walkable(sp, tiling, pt, scale, y = 0) {
   const i = tileAt(sp, tiling, pt);
   const t = tiling.tiles[i];
   if (t.tower && sp.dist(pos(t.M), pt) < 0.16 * scale) return false;
-  for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), pt) < 0.07 * scale) return false;
+  if (tiling.pillars) for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), pt) < 0.07 * scale) return false;
   if (tiling.propBuckets && propSpan(sp, tiling, pt, y, scale, i).block) return false;
   return insideTile(sp, tiling, t, pt);
 }
@@ -373,7 +392,7 @@ export function solidAt(sp, tiling, p, scale) {
   const t = tiling.tiles[ti];
   if (h < WALL_H * scale && !insideTile(sp, tiling, t, f)) return true;
   if (t.tower && h < TOWER_H * scale && sp.dist(pos(t.M), f) < TOWER_R * scale) return true;
-  if (h < 0.5 * scale) for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), f) < PILLAR_R * scale) return true;
+  if (tiling.pillars && h < 0.5 * scale) for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), f) < PILLAR_R * scale) return true;
   if (tiling.propBuckets && h < tiling.propTop) {
     for (const P of tiling.propBuckets[ti]) {
       if (P.dead) continue;

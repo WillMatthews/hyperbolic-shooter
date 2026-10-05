@@ -53,7 +53,8 @@ const pump = setInterval(() => {
   for (const c of all) if (c.w && c.m) c.send({ t: 's', w: c.w, m: c.m, pitch: 0, y: 0, wep: 'mg', dead: c.dead, c: 0 });
 }, 33);
 await wait(300);
-const host = all.find((c) => c.lobby?.host === c.id) || A;
+const host = all.find((c) => c.lobby?.host === c.id);
+if (!host) { console.log('FAIL: another client is host (stale connections from an earlier run? wait ~20 s)'); process.exit(1); }
 const set = (s) => host.send({ t: 'settings', s });
 const startMatch = async () => {
   for (const c of all) c.spawns = [];
@@ -63,7 +64,7 @@ const startMatch = async () => {
 const backToLobby = async () => { for (let i = 0; i < 40 && host.lobby?.phase !== 'lobby'; i++) await wait(500); };
 // v reports a lethal projectile hit from killer k (victims self-report splash)
 let bid = 0;
-const frag = async (v, k) => { v.send({ t: 'hit', by: k.id, wep: 'rl', dmg: 100, bid: `t${bid++}` }); await wait(150); };
+const frag = async (v, k) => { v.send({ t: 'hit', by: k.id, wep: 'rl', dmg: 100, bid: `t${Date.now()}.${bid++}` }); await wait(150); };
 const respawn = async (c) => { await wait(600); c.send({ t: 'respawn' }); await wait(300); c.dead = false; await wait(1200); };
 
 A.send({ t: 'team', team: 'red' }); B.send({ t: 'team', team: 'red' }); C.send({ t: 'team', team: 'blue' });
@@ -169,6 +170,7 @@ const reds = D.snap?.p.filter((p) => p.tm === 'red').length, blues = D.snap?.p.f
 check(D.me()?.tm === 'blue' && D.w === 'S', 'auto-balance: a late joiner goes to the short side (and its base)', `${reds} red / ${blues} blue, ${D.me()?.tm} in ${D.w}`);
 
 clearInterval(pump);
-for (const c of all) c.ws.close();
+// close cleanly, so the server drops us now (a stale host would break the next run)
+await Promise.race([Promise.all(all.map((c) => new Promise((r) => { c.ws.once('close', r); c.ws.close(); }))), wait(2000)]);
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exit(fails ? 1 : 0);
