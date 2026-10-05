@@ -2,7 +2,7 @@
 // Clients own their movement; victims report hits on themselves, shooters
 // report hits on bots; hitscan shooters claim hits ('fire') which the server
 // checks against each victim rewound to the shooter's render time. The server
-// keeps score, runs the bots (bots.js) and health pickups (pickups.js) and
+// keeps score and inventories, runs the bots (bots.js) and items (pickups.js) and
 // relays a timestamped snapshot of everything at 30 Hz.
 
 import http from 'node:http';
@@ -12,11 +12,11 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
-import { layout, MAX_DMG, PLAYER, ARSENAL } from './public/shared.js';
+import { layout, MAX_DMG, PLAYER, ARSENAL, newKit } from './public/shared.js';
 import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
 import { setWorldLookup, portalEnd } from './public/portalgeo.js';
 import { createBots } from './bots.js';
-import { createPickups } from './pickups.js';
+import { createPickups, absorb } from './pickups.js';
 import { createAnnouncer } from './announcer.js';
 
 const PORT = +process.env.PORT || 8080;
@@ -93,11 +93,11 @@ const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kill: { a: a 
 // info: what the shot knew, for the announcer (head, far, K, ported)
 function damage(victim, dmg, attacker, wep, info) {
   if (dmg <= 0 || victim.hp <= 0 || victim.dead) return;
-  victim.hp -= dmg;
+  victim.hp -= absorb(victim, dmg); // armour first
   if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', id: victim.id, kill: victim.hp <= 0, dmg: Math.round(dmg) });
   if (victim.hp > 0) return;
   victim.deaths++;
-  victim.hp = PLAYER.maxHp;
+  Object.assign(victim, newKit(), { invDirty: true }); // respawn with the Q3 loadout
   victim.diedAt = Date.now();
   if (!victim.bot) victim.dead = true; // until its client says so
   if (victim.bot) bots.died(victim);
@@ -144,6 +144,7 @@ function hurt(victim, dmg, attacker, wep, from, info) {
 function onFire(shooter, msg) {
   const wep = Object.hasOwn(ARSENAL, msg.wep) && ARSENAL[msg.wep], W = isWorld(msg.w) && worlds[msg.w];
   if (!wep?.hitscan || !W || msg.w !== shooter.w || shooter.dead || !shooter.m) return;
+  if (!shooter.has[msg.wep] || !(shooter.ammo[msg.wep] >= 1)) { shooter.invDirty = true; return void bad('ammo'); }
   const frames = msg.frames, sc = W.world.scale, maxLen = wep.range * sc;
   if (!Array.isArray(frames) || !frames.length || frames.length > wep.pellets || !frames.every(validM)) return;
   const lens = frames.map((_, i) => Math.max(0, Math.min(+msg.lens?.[i] || 0, W.world.K > 0 ? Math.min(maxLen, 2 * Math.PI) : maxLen)));
@@ -151,8 +152,9 @@ function onFire(shooter, msg) {
   const now = Date.now(), cd = wep.cooldown * 1000, b = (shooter.guns ||= {})[msg.wep] ||= { tok: 1, t: now };
   b.tok = Math.min(1 + 250 / cd, b.tok + (now - b.t) / cd);
   b.t = now;
-  if (b.tok < 1) { netStats.rateDrop++; return; }
+  if (b.tok < 1) { netStats.rateDrop++; shooter.invDirty = true; return; }
   b.tok -= 1;
+  shooter.ammo[msg.wep]--; // one per shot (a whole shotgun volley, one 50 ms lightning tick)
   netStats.fires++;
   const sp = W.sp, B = frames.map((f) => sp.renorm(Float64Array.from(f)));
   // per pellet: segments {w, W, B, len, before} (before: curvature units travelled in earlier worlds)
@@ -211,11 +213,18 @@ function onFire(shooter, msg) {
 const pickups = createPickups(worlds);
 const bots = createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, newId: () => nextId++, colors: COLORS });
 
+// The inventory goes to its owner only (the snapshot stays lean). Clients
+// predict their own ammo use, so this is sent on pickups, damage to armour,
+// decay, respawn and rejected shots rather than every shot.
+const sendInv = (p) => send(p.ws, { t: 'inv', hp: p.hp, armor: p.armor, ammo: p.ammo, has: Object.keys(p.has).filter((k) => p.has[k]) });
+
 // ---------------------------------------------------------------- loop
 
 function tick(dt) {
   bots.tick(dt);
   if (!players.size) return;
+  pickups.decay(players, dt);
+  for (const p of players.values()) if (p.invDirty) { p.invDirty = false; sendInv(p); }
   const ts = Date.now();
   for (const p of players.values()) record(p, ts);
   broadcast({
@@ -289,7 +298,7 @@ wss.on('connection', (ws) => {
   const handle = (msg) => {
     if (msg.t === 'join' && !me) {
       const id = nextId++;
-      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: isWorld(msg.w) ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT };
+      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: isWorld(msg.w) ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT, ...newKit(), invDirty: true };
       players.set(id, me);
       send(ws, { t: 'welcome', id, color: me.color });
       feed(`${me.name} entered ${WORLDS[me.w].name.toLowerCase()} space`);
@@ -318,21 +327,33 @@ wss.on('connection', (ws) => {
         if (isWorld(msg.w) && msg.w !== me.w) { me.w = msg.w; me.m = null; me.hopAt = Date.now(); }
         break;
       case 'shot':
-        if (isWorld(msg.w) && Array.isArray(msg.frames) && msg.frames.length <= 16 && msg.frames.every(validM))
-          broadcast({ t: 'shot', id: me.id, w: msg.w, wep: str(msg.wep, 12), frames: msg.frames.map(lean), bid: str(msg.bid, 40) }, me.id);
+        if (msg.wep !== 'rl' || !me.has.rl || !(me.ammo.rl >= 1)) { me.invDirty = true; break; }
+        if (isWorld(msg.w) && Array.isArray(msg.frames) && msg.frames.length === 1 && msg.frames.every(validM)) {
+          me.ammo.rl--;
+          // remember it: a 'boom' is only accepted for a rocket this player actually fired
+          (me.rockets ||= new Map()).set(str(msg.bid, 40), Date.now());
+          for (const [k, t] of me.rockets) if (Date.now() - t > 30000) me.rockets.delete(k);
+          broadcast({ t: 'shot', id: me.id, w: msg.w, wep: 'rl', frames: msg.frames.map(lean), bid: str(msg.bid, 40) }, me.id);
+        }
         break;
-      case 'boom':
+      case 'boom': {
+        const base = str(msg.bid, 40).replace(/\.\d+$/, ''), fired = me.rockets?.get(base);
+        if (!fired || Date.now() - fired > (ARSENAL.rl.life + 2) * 1000) break;
+        me.rockets.delete(base);
         if (isWorld(msg.w) && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite)) {
           if (booms.size > 2000) booms.clear();
           booms.set(str(msg.bid, 40), { far: +msg.far || 0, ported: msg.ported === true, K: worlds[msg.w].world.K });
           broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: str(msg.bid, 40), wep: 'rl' }, me.id);
         }
         break;
+      }
       case 'hit': onHit(me, msg); break;
       case 'npc': onNpcHit(me, msg); break;
-      case 'pickup':
-        if (msg.w === me.w && pickups.take(me, +msg.id, 0.25)) send(ws, { t: 'picked', w: me.w, id: +msg.id, hp: me.hp });
+      case 'pickup': {
+        const kind = msg.w === me.w && pickups.take(me, +msg.id, 0.25);
+        if (kind) { send(ws, { t: 'picked', w: me.w, id: +msg.id, kind }); me.invDirty = false; sendInv(me); }
         break;
+      }
     }
   };
   ws.on('close', () => {

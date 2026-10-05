@@ -52,7 +52,7 @@ let booms = []; // {w, M, age}
 export function initWeapons(ctx) {
   G = ctx;
   const bar = document.getElementById('weapons');
-  bar.innerHTML = ARSENAL_ORDER.map((k) => `<div class="slot" data-k="${k}"><b>${ARSENAL[k].slot}</b> ${ARSENAL[k].name}<div class="cd"><i></i></div></div>`).join('');
+  bar.innerHTML = ARSENAL_ORDER.map((k) => `<div class="slot" data-k="${k}"><b>${ARSENAL[k].slot}</b> ${ARSENAL[k].name} <span class="am"></span><div class="cd"><i></i></div></div>`).join('');
   addEventListener('keydown', (e) => {
     if (!G.playing || e.repeat || document.activeElement?.tagName === 'INPUT') return;
     const n = /^Digit([1-9])$/.exec(e.code);
@@ -64,7 +64,10 @@ export function initWeapons(ctx) {
     if (!G.playing || !e.deltaY || now - wheelT < 90) return;
     wheelT = now;
     const n = ARSENAL_ORDER.length, i = ARSENAL_ORDER.indexOf(G.me.wep);
-    selectWeapon(ARSENAL_ORDER[(i + Math.sign(e.deltaY) + n) % n]);
+    for (let j = 1; j < n; j++) {
+      const k = ARSENAL_ORDER[(i + j * Math.sign(e.deltaY) + n * n) % n];
+      if (G.me.has[k]) return void selectWeapon(k);
+    }
   }, { passive: true });
   // the gun lags behind the mouse a little
   addEventListener('mousemove', (e) => {
@@ -79,13 +82,27 @@ export const recoil = () => kick * 0.6;
 
 export function selectWeapon(key) {
   const me = G.me;
-  if (!me || !ARSENAL[key] || key === me.wep) return;
+  if (!me || !ARSENAL[key] || key === me.wep || !me.has[key]) return;
   lastWep = me.wep;
   me.wep = key;
   me.fireT = Math.max(cd[key], SWITCH_T);
   swapT = SWITCH_T;
   kick = 0;
   sfx('swap', 0.5);
+}
+
+// Q3-ish preference, worst to best: auto-switch on a better new weapon, and
+// fall back to the best one with ammo when the current one runs dry.
+const RANK = ['mg', 'sg', 'lg', 'rl', 'rg'];
+const armed = (k) => G.me.has[k] && G.me.ammo[k] > 0;
+const bestArmed = () => [...RANK].reverse().find(armed);
+
+// The server sent my inventory; `had` is the previous has-set.
+export function onInventory(had) {
+  const me = G.me;
+  const fresh = RANK.filter((k) => me.has[k] && !had?.[k]).at(-1);
+  if (fresh && RANK.indexOf(fresh) > RANK.indexOf(me.wep)) selectWeapon(fresh);
+  else if (!me.has[me.wep]) { me.wep = bestArmed() || 'mg'; swapT = SWITCH_T; } // respawned: back to the machinegun
 }
 
 // ---------------------------------------------------------------- rays
@@ -194,6 +211,16 @@ function pellets(B, wep, sp) {
 export function fireWeapon() {
   const me = G.me, key = me.wep, wep = ARSENAL[key], v = G.view, sp = v.sp;
   if (cd[key] > 0 || me.dead) return;
+  if (!armed(key)) {
+    // empty: a dry click, then the best gun that still has ammo
+    cd[key] = 0.5;
+    me.fireT = 0.5;
+    sfx('noammo');
+    const b = bestArmed();
+    if (b) selectWeapon(b);
+    return;
+  }
+  me.ammo[key]--; // predicted; the server keeps the real count and corrects us via 'inv'
   cd[key] += wep.cooldown;
   me.fireT = cd[key];
   kick = Math.min(1, (key === 'mg' || key === 'lg' ? kick : 0) + LOOK[key].kick);
@@ -404,92 +431,102 @@ function fxMeshes(v) {
     return f.mesh();
   };
 
-  // view models, modelled around the grip (origin); muzzle at z = -LOOK.tip.
-  // Two meshes per gun: the lit body and its unlit glowing accents.
-  const gun = (k) => {
-    const g = new Builder(sp, sc * GS), e = new Builder(sp, sc * GS), { body, acc } = LOOK[k];
-    const dark = body.map((x) => x * 0.55), mid = body.map((x) => x * 0.8);
-    const box = (b, x0, x1, y0, y1, z0, z1, col) => b.box(x0, x1, y0, y1, z0, z1, col, 1, b === e ? { unlit: true } : undefined);
-    // octagonal cylinder along z
-    const cyl = (b, cx, cy, r, z0, z1, col, n = 8) => {
-      const P = (i, z) => [cx + r * Math.cos((TAU * (i + 0.5)) / n), cy + r * Math.sin((TAU * (i + 0.5)) / n), z];
-      const cen = [cx, cy, (z0 + z1) / 2], opts = b === e ? { unlit: true } : undefined;
-      for (let i = 0; i < n; i++) {
-        b.flatTri(P(i, z0), P(i + 1, z0), P(i + 1, z1), col, cen, 1, opts);
-        b.flatTri(P(i, z0), P(i + 1, z1), P(i, z1), col, cen, 1, opts);
-        b.flatTri([cx, cy, z0], P(i, z0), P(i + 1, z0), col, cen, 1, opts);
-        b.flatTri([cx, cy, z1], P(i, z1), P(i + 1, z1), col, cen, 1, opts);
-      }
-    };
-    if (k === 'mg') {
-      box(g, -0.014, 0.014, -0.012, 0.016, -0.07, 0.045, body);           // receiver
-      box(g, -0.006, 0.006, 0.016, 0.021, -0.065, 0.03, dark);            // top rail
-      box(g, -0.004, 0.004, 0.021, 0.031, -0.02, -0.006, dark);           // rear sight
-      box(e, -0.0015, 0.0015, 0.026, 0.029, -0.0065, -0.004, acc);
-      cyl(g, 0, 0.004, 0.011, -0.135, -0.07, mid);                         // handguard
-      for (const x of [-0.0112, 0.0112]) box(e, x - 0.0008, x + 0.0008, 0.001, 0.007, -0.128, -0.078, acc);
-      cyl(g, 0, 0.004, 0.0045, -0.172, -0.135, dark, 6);                   // barrel
-      cyl(e, 0, 0.004, 0.0068, -0.18, -0.172, acc);                        // muzzle ring
-      box(g, -0.008, 0.008, -0.052, -0.012, -0.05, -0.028, dark);         // magazine
-      box(g, -0.0085, 0.0085, -0.056, -0.012, 0.006, 0.03, dark);         // grip
-      box(g, -0.009, 0.009, -0.022, 0.01, 0.045, 0.06, mid);              // stock
-      box(e, -0.0144, 0.0144, 0.004, 0.006, -0.06, 0.032, acc);           // side strip
-    } else if (k === 'sg') {
-      box(g, -0.022, 0.022, -0.016, 0.015, -0.055, 0.04, body);           // breech
-      for (const x of [-0.0095, 0.0095]) {
-        cyl(g, x, 0.005, 0.0085, -0.148, -0.055, dark);                    // barrels
-        cyl(e, x, 0.005, 0.0098, -0.152, -0.144, acc);                     // muzzle bands
-      }
-      box(g, -0.018, 0.018, -0.018, -0.004, -0.13, -0.07, mid);           // pump
-      for (let i = 0; i < 4; i++) box(g, -0.0185, 0.0185, -0.0165, -0.0145, -0.124 + i * 0.014, -0.118 + i * 0.014, dark);
-      for (let i = 0; i < 3; i++) box(e, -0.0265, -0.022, -0.009, 0.005, -0.04 + i * 0.017, -0.03 + i * 0.017, acc); // shells
-      box(e, -0.004, 0.004, 0.015, 0.018, -0.05, 0.03, acc);              // top rib
-      box(g, -0.009, 0.009, -0.062, -0.016, 0.008, 0.034, dark);          // grip
-      box(g, -0.012, 0.012, -0.026, 0.008, 0.04, 0.055, mid);             // stock stub
-    } else if (k === 'rl') {
-      cyl(g, 0, 0.008, 0.021, -0.155, 0.03, body, 10);                    // tube
-      cyl(g, 0, 0.008, 0.027, -0.172, -0.152, dark, 10);                   // flared mouth
-      cyl(e, 0, 0.008, 0.016, -0.1745, -0.17, acc, 10);                    // warhead glow
-      cyl(e, 0, 0.008, 0.0222, -0.065, -0.058, acc, 10);                   // bands
-      cyl(e, 0, 0.008, 0.0222, -0.012, -0.005, acc, 10);
-      cyl(g, 0, 0.008, 0.025, 0.03, 0.04, dark, 10);                     // exhaust ring
-      box(g, -0.0075, 0.0075, -0.072, -0.018, -0.008, 0.016, dark);       // grip
-      box(g, -0.007, 0.007, -0.06, -0.018, -0.1, -0.082, dark);           // fore grip
-      box(g, -0.006, 0.006, 0.028, 0.041, -0.075, -0.025, dark);          // scope
-      box(e, -0.004, 0.004, 0.03, 0.039, -0.0765, -0.074, acc);
-    } else if (k === 'lg') {
-      box(g, -0.017, 0.017, -0.018, 0.014, -0.05, 0.045, body);           // body
-      cyl(g, 0, 0, 0.013, -0.125, -0.05, mid);                             // coil housing
-      for (let z = -0.118; z < -0.055; z += 0.016) cyl(e, 0, 0, 0.0152, z, z + 0.005, acc); // glowing coils
-      cyl(g, 0, 0, 0.005, -0.162, -0.125, dark, 6);                        // emitter rod
-      for (const a of [0, 2.09, 4.19]) {                                   // prongs
-        const px = Math.cos(a) * 0.011, py = Math.sin(a) * 0.011;
-        box(g, px - 0.002, px + 0.002, py - 0.002, py + 0.002, -0.165, -0.125, dark);
-      }
-      cyl(e, 0, 0, 0.0075, -0.172, -0.162, acc);                           // tip
-      box(e, 0.017, 0.0205, -0.01, 0.006, -0.04, 0.03, acc);              // cell
-      box(g, -0.0085, 0.0085, -0.058, -0.018, 0.008, 0.034, dark);        // grip
-    } else {
-      box(g, -0.012, 0.012, -0.016, 0.012, -0.06, 0.045, body);           // body
-      box(g, -0.005, 0.005, 0.012, 0.02, -0.07, 0.04, dark);              // spine
-      box(g, -0.002, 0.002, 0.009, 0.013, -0.21, -0.07, dark);            // rail over the coils
-      cyl(e, 0, -0.002, 0.0078, -0.235, -0.06, acc, 6);                    // charged core
-      for (let z = -0.205; z < -0.07; z += 0.03) cyl(g, 0, -0.002, 0.011, z, z + 0.006, mid);  // coils
-      for (const x of [-0.009, 0.009]) box(g, x - 0.0025, x + 0.0025, -0.006, 0.003, -0.25, -0.205, dark); // prongs
-      box(e, -0.0175, -0.012, -0.01, 0.006, -0.035, 0.03, acc);           // energy cell
-      box(g, -0.0075, 0.0075, -0.056, -0.016, 0.015, 0.04, dark);         // grip
-    }
-    return { body: g.mesh(), glow: e.mesh() };
-  };
-
   const m = {
     shells: [0.2, 0.4, 0.6, 0.8, 1].map((f) => sphere(f * R)),
     rocket: rocket.mesh(),
     flash: Object.fromEntries(ARSENAL_ORDER.map((k) => [k, flash(LOOK[k].fs)])),
-    guns: Object.fromEntries(ARSENAL_ORDER.map((k) => [k, gun(k)])),
+    guns: Object.fromEntries(ARSENAL_ORDER.map((k) => [k, buildGun(sp, sc * GS, k)])),
   };
   meshCache.set(v.key, m);
   return m;
+}
+
+// view models, modelled around the grip (origin); muzzle at z = -LOOK.tip.
+// Two meshes per gun: the lit body and its unlit glowing accents.
+function buildGun(sp, scale, k) {
+  const g = new Builder(sp, scale), e = new Builder(sp, scale), { body, acc } = LOOK[k];
+  const dark = body.map((x) => x * 0.55), mid = body.map((x) => x * 0.8);
+  const box = (b, x0, x1, y0, y1, z0, z1, col) => b.box(x0, x1, y0, y1, z0, z1, col, 1, b === e ? { unlit: true } : undefined);
+  // octagonal cylinder along z
+  const cyl = (b, cx, cy, r, z0, z1, col, n = 8) => {
+    const P = (i, z) => [cx + r * Math.cos((TAU * (i + 0.5)) / n), cy + r * Math.sin((TAU * (i + 0.5)) / n), z];
+    const cen = [cx, cy, (z0 + z1) / 2], opts = b === e ? { unlit: true } : undefined;
+    for (let i = 0; i < n; i++) {
+      b.flatTri(P(i, z0), P(i + 1, z0), P(i + 1, z1), col, cen, 1, opts);
+      b.flatTri(P(i, z0), P(i + 1, z1), P(i, z1), col, cen, 1, opts);
+      b.flatTri([cx, cy, z0], P(i, z0), P(i + 1, z0), col, cen, 1, opts);
+      b.flatTri([cx, cy, z1], P(i, z1), P(i + 1, z1), col, cen, 1, opts);
+    }
+  };
+  if (k === 'mg') {
+    box(g, -0.014, 0.014, -0.012, 0.016, -0.07, 0.045, body);           // receiver
+    box(g, -0.006, 0.006, 0.016, 0.021, -0.065, 0.03, dark);            // top rail
+    box(g, -0.004, 0.004, 0.021, 0.031, -0.02, -0.006, dark);           // rear sight
+    box(e, -0.0015, 0.0015, 0.026, 0.029, -0.0065, -0.004, acc);
+    cyl(g, 0, 0.004, 0.011, -0.135, -0.07, mid);                         // handguard
+    for (const x of [-0.0112, 0.0112]) box(e, x - 0.0008, x + 0.0008, 0.001, 0.007, -0.128, -0.078, acc);
+    cyl(g, 0, 0.004, 0.0045, -0.172, -0.135, dark, 6);                   // barrel
+    cyl(e, 0, 0.004, 0.0068, -0.18, -0.172, acc);                        // muzzle ring
+    box(g, -0.008, 0.008, -0.052, -0.012, -0.05, -0.028, dark);         // magazine
+    box(g, -0.0085, 0.0085, -0.056, -0.012, 0.006, 0.03, dark);         // grip
+    box(g, -0.009, 0.009, -0.022, 0.01, 0.045, 0.06, mid);              // stock
+    box(e, -0.0144, 0.0144, 0.004, 0.006, -0.06, 0.032, acc);           // side strip
+  } else if (k === 'sg') {
+    box(g, -0.022, 0.022, -0.016, 0.015, -0.055, 0.04, body);           // breech
+    for (const x of [-0.0095, 0.0095]) {
+      cyl(g, x, 0.005, 0.0085, -0.148, -0.055, dark);                    // barrels
+      cyl(e, x, 0.005, 0.0098, -0.152, -0.144, acc);                     // muzzle bands
+    }
+    box(g, -0.018, 0.018, -0.018, -0.004, -0.13, -0.07, mid);           // pump
+    for (let i = 0; i < 4; i++) box(g, -0.0185, 0.0185, -0.0165, -0.0145, -0.124 + i * 0.014, -0.118 + i * 0.014, dark);
+    for (let i = 0; i < 3; i++) box(e, -0.0265, -0.022, -0.009, 0.005, -0.04 + i * 0.017, -0.03 + i * 0.017, acc); // shells
+    box(e, -0.004, 0.004, 0.015, 0.018, -0.05, 0.03, acc);              // top rib
+    box(g, -0.009, 0.009, -0.062, -0.016, 0.008, 0.034, dark);          // grip
+    box(g, -0.012, 0.012, -0.026, 0.008, 0.04, 0.055, mid);             // stock stub
+  } else if (k === 'rl') {
+    cyl(g, 0, 0.008, 0.021, -0.155, 0.03, body, 10);                    // tube
+    cyl(g, 0, 0.008, 0.027, -0.172, -0.152, dark, 10);                   // flared mouth
+    cyl(e, 0, 0.008, 0.016, -0.1745, -0.17, acc, 10);                    // warhead glow
+    cyl(e, 0, 0.008, 0.0222, -0.065, -0.058, acc, 10);                   // bands
+    cyl(e, 0, 0.008, 0.0222, -0.012, -0.005, acc, 10);
+    cyl(g, 0, 0.008, 0.025, 0.03, 0.04, dark, 10);                     // exhaust ring
+    box(g, -0.0075, 0.0075, -0.072, -0.018, -0.008, 0.016, dark);       // grip
+    box(g, -0.007, 0.007, -0.06, -0.018, -0.1, -0.082, dark);           // fore grip
+    box(g, -0.006, 0.006, 0.028, 0.041, -0.075, -0.025, dark);          // scope
+    box(e, -0.004, 0.004, 0.03, 0.039, -0.0765, -0.074, acc);
+  } else if (k === 'lg') {
+    box(g, -0.017, 0.017, -0.018, 0.014, -0.05, 0.045, body);           // body
+    cyl(g, 0, 0, 0.013, -0.125, -0.05, mid);                             // coil housing
+    for (let z = -0.118; z < -0.055; z += 0.016) cyl(e, 0, 0, 0.0152, z, z + 0.005, acc); // glowing coils
+    cyl(g, 0, 0, 0.005, -0.162, -0.125, dark, 6);                        // emitter rod
+    for (const a of [0, 2.09, 4.19]) {                                   // prongs
+      const px = Math.cos(a) * 0.011, py = Math.sin(a) * 0.011;
+      box(g, px - 0.002, px + 0.002, py - 0.002, py + 0.002, -0.165, -0.125, dark);
+    }
+    cyl(e, 0, 0, 0.0075, -0.172, -0.162, acc);                           // tip
+    box(e, 0.017, 0.0205, -0.01, 0.006, -0.04, 0.03, acc);              // cell
+    box(g, -0.0085, 0.0085, -0.058, -0.018, 0.008, 0.034, dark);        // grip
+  } else {
+    box(g, -0.012, 0.012, -0.016, 0.012, -0.06, 0.045, body);           // body
+    box(g, -0.005, 0.005, 0.012, 0.02, -0.07, 0.04, dark);              // spine
+    box(g, -0.002, 0.002, 0.009, 0.013, -0.21, -0.07, dark);            // rail over the coils
+    cyl(e, 0, -0.002, 0.0078, -0.235, -0.06, acc, 6);                    // charged core
+    for (let z = -0.205; z < -0.07; z += 0.03) cyl(g, 0, -0.002, 0.011, z, z + 0.006, mid);  // coils
+    for (const x of [-0.009, 0.009]) box(g, x - 0.0025, x + 0.0025, -0.006, 0.003, -0.25, -0.205, dark); // prongs
+    box(e, -0.0175, -0.012, -0.01, 0.006, -0.035, 0.03, acc);           // energy cell
+    box(g, -0.0075, 0.0075, -0.056, -0.016, 0.015, 0.04, dark);         // grip
+  }
+  return { body: g.mesh(), glow: e.mesh() };
+}
+
+// Weapon item models: the view model, bigger, centred on the gun (mid: how far
+// to shift the frame along +z so it spins about its middle).
+const ITEM_GS = 1.5, MID = { mg: 0.06, sg: 0.05, rl: 0.07, lg: 0.06, rg: 0.1 };
+const itemCache = new Map();
+export function itemGun(v, k) {
+  const key = `${v.key}:${k}`;
+  if (!itemCache.has(key)) itemCache.set(key, { ...buildGun(v.sp, v.W.scale * ITEM_GS, k), mid: MID[k] * ITEM_GS * v.W.scale });
+  return itemCache.get(key);
 }
 
 // ---------------------------------------------------------------- drawing
@@ -523,8 +560,12 @@ export function drawWeaponFx(v) {
 export function drawWeapons() {
   const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, m = fxMeshes(v), look = LOOK[me.wep];
   for (const el of document.querySelectorAll('#weapons .slot')) {
-    const key = el.dataset.k;
+    const key = el.dataset.k, n = me.has[key] ? String(me.ammo[key] ?? 0) : '';
     el.classList.toggle('on', key === me.wep);
+    el.classList.toggle('no', !me.has[key]);
+    el.classList.toggle('dry', !!me.has[key] && !(me.ammo[key] > 0));
+    const am = el.querySelector('.am');
+    if (am.textContent !== n) am.textContent = n;
     el.lastChild.firstChild.style.width = `${100 * (1 - Math.max(0, cd[key]) / ARSENAL[key].cooldown)}%`;
   }
   if (me.dead) return;
