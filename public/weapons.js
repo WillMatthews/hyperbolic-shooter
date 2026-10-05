@@ -594,7 +594,7 @@ export function drawWeaponFx(v) {
 export function drawWeapons() {
   const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, m = fxMeshes(v), look = LOOK[me.wep];
   for (const el of document.querySelectorAll('#weapons .slot')) {
-    const key = el.dataset.k, n = me.has[key] ? String(me.ammo[key] ?? 0) : '';
+    const key = el.dataset.k, n = me.has[key] ? (me.ammo[key] >= 999 ? '∞' : String(me.ammo[key] ?? 0)) : '';
     el.classList.toggle('on', key === me.wep);
     el.classList.toggle('no', !me.has[key]);
     el.classList.toggle('dry', !!me.has[key] && !(me.ammo[key] > 0));

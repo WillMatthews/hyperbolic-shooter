@@ -52,6 +52,11 @@ export function createBarrels({ worlds, players, broadcast, damage }) {
 
   return {
     hit,
+    // a new match: every barrel back, nothing pending
+    reset() {
+      pending = [];
+      for (const m of Object.values(state)) for (const b of m.values()) { b.P.dead = false; b.hp = BARREL.hp; b.until = 0; }
+    },
     alive: (w, id) => !!state[w]?.get(id) && !state[w].get(id).P.dead,
     centre: (w, id) => centre(worlds[w], state[w].get(id).P),
     // splash from a rocket going off at world point p

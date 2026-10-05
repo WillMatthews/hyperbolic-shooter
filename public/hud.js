@@ -198,7 +198,7 @@ export function showDeath(title, sub) {
   $('death-sub').textContent = sub;
   $('death').style.display = 'block';
 }
-export function deathCountdown(t) { $('death-count').textContent = t > 0 ? `respawning in ${t.toFixed(1)}` : ''; }
+export function deathCountdown(t, after = '') { $('death-count').textContent = t > 0 ? `respawning in ${t.toFixed(1)}` : after || ''; }
 export function hideDeath() { $('death').style.display = 'none'; }
 // Speedometer (toggle with `), horizontal speed in Quake units/s. Remembered per browser.
 let speedoOn = false;

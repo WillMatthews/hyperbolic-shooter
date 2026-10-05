@@ -10,20 +10,22 @@
 // deliberately human: the bot tracks a lagged estimate of the target (position
 // and velocity filters, so strafe reversals fool it for a moment), turns its
 // view at a capped rate, holds fire while turning fast, and its noise grows
-// with the target's angular speed. Difficulty: HYPO_BOT_SKILL 1–5 (Q3's
-// "I Can Win" … "Nightmare!"), default 2 ("Hurt Me Plenty").
+// with the target's angular speed. Difficulty 1–5 (Q3's "I Can Win" …
+// "Nightmare!") is a lobby setting (setSkill); HYPO_BOT_SKILL sets its default.
+// The match (match.js) decides how many bots each world gets, when they may
+// move and shoot (live), and what they spawn with (kit).
 
 import { ORIGIN, mul, pos, solidAt, walkable, propNear, TOWER_H } from './public/geom.js';
-import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, newKit, useful } from './public/shared.js';
+import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, useful } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
 import { pmove } from './public/movement.js';
 import { raySegments, blocked } from './public/portalgeo.js';
+import { tally } from './match.js';
 
 const RL = ARSENAL.rl;
 const SELF_SPLASH = 0.5;   // own rockets hurt half (as for humans)
 const TRACE_MAX = 12;      // player units a hitscan ray is traced against scenery
 const SPAWN_PROT = 1000;   // ms, a fresh bot can't be hit
-const MIN_PEOPLE = +(process.env.HYPO_BOTS ?? 3); // humans + bots per occupied world
 const RESPAWN = 2;         // s
 const NEAR = 1, FAR = 1.6; // preferred range band, player units
 const STICKY = 0.75;       // current target's distance multiplier when re-choosing
@@ -60,9 +62,11 @@ const LEVELS = {
 };
 export const BOT_SKILL = Math.max(1, Math.min(5, Math.round(+process.env.HYPO_BOT_SKILL || 2)));
 
-export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId, colors }) {
+// count(w): bots wanted in world w while a human plays there; live(): may bots
+// move and shoot; kit(): a spawn loadout
+export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId, colors, count, live, kit }) {
   let rockets = []; // {w, B, age, owner, bid}
-  let seq = 0;
+  let seq = 0, level = BOT_SKILL;
   const stats = { fired: { mg: 0, lg: 0, rg: 0, rl: 0 }, hits: { mg: 0, lg: 0, rg: 0, rl: 0 }, losBlocked: 0 };
 
   const spawnFrame = (W) => {
@@ -73,7 +77,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
 
   // The level's numbers with ±12 % per-bot jitter, so a lobby isn't uniform.
   function skillOf() {
-    const i = BOT_SKILL - 1, j = () => rand(0.88, 1.12), L = LEVELS;
+    const i = level - 1, j = () => rand(0.88, 1.12), L = LEVELS;
     const pair = (p) => p[i].map((x) => x * j());
     return {
       react: L.react[i] * j(), turn: L.turn[i] * j(), posLag: L.posLag[i] * j(), velLag: L.velLag[i] * j(),
@@ -94,7 +98,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: PLAYER.maxHp, score: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT,
       respawnT: 0, strafe: 1, strafeT: rand(1, 3), fireT: rand(0.6, 1.2), wander: 0, wepT: 0, burstT: 0, wob: rand(0, 6),
       skill: skillOf(), tgt: null, seen: 0, track: null, est: null, losT: 0, los: true, turnW: 0, onT: 0, stuckT: 0, hopSide: 1, dodgeT: 0,
-      goal: null, goalT: rand(0.5, 2), ...newKit(),
+      goal: null, goalT: rand(0.5, 2), ...kit(),
     });
     feed(`${name} (bot) entered ${W.world.name.toLowerCase()} space`);
   }
@@ -104,13 +108,13 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     broadcast({ t: 'leave', id: b.id });
   }
 
-  // keep humans + bots >= MIN_PEOPLE in every world that has a human
+  // count(w) bots in every world that has a human player
   function populate() {
     for (const W of Object.values(worlds)) {
       const here = [...players.values()].filter((p) => p.w === W.key);
       const humans = here.filter((p) => !p.bot).length;
       const bots = here.filter((p) => p.bot);
-      const want = humans ? Math.max(0, MIN_PEOPLE - humans) : 0;
+      const want = humans ? count(W.key) : 0;
       for (let i = bots.length; i < want; i++) add(W);
       for (const b of bots.slice(want)) remove(b);
     }
@@ -165,6 +169,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const B = sp.renorm(mul(F, sp.trans(2, -0.12 * sc)));
     stats.fired[key] += n;
     if (!wep.hitscan) {
+      tally(b, key, 1, 0);
       const bid = `b${b.id}:${seq++}`;
       rockets.push({ w: b.w, B, age: 0, owner: b.id, bid: `${bid}.0` });
       broadcast({ t: 'shot', id: b.id, w: b.w, wep: key, frames: [lean(B)], bid });
@@ -193,6 +198,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     if (keg) barrels.hit(end.w, keg.id, wep.dmg * n, b);
     const hops = segs.length > 1 ? [segs.slice(1).map((g) => ({ w: g.w, f: lean(g.B), len: r6(g.len) }))] : undefined;
     broadcast({ t: 'fire', id: b.id, w: b.w, wep: key, frames: [lean(B)], lens: [r6(segs[0].len)], hops });
+    tally(b, key, n, hit.length ? n : 0);
     for (const { v, from, info } of hit) {
       stats.hits[key] += n;
       hurt(v, wep.dmg * n, b, key, from, info);
@@ -534,9 +540,16 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     stats,
     tick(dt) {
       populate();
+      if (!live()) return void (rockets = []); // frozen: countdown, intermission
       for (const b of players.values()) if (b.bot) think(b, worlds[b.w], dt);
       tickRockets(dt);
     },
+    defaultSkill: BOT_SKILL,
+    setSkill(n) {
+      level = Math.max(1, Math.min(5, Math.round(n) || BOT_SKILL));
+      for (const b of players.values()) if (b.bot) b.skill = skillOf();
+    },
+    kick(id) { const b = players.get(id); if (b?.bot) remove(b); },
     // called by damage() when a bot's hp runs out
     died(b) {
       b.dead = true;

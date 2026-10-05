@@ -16,7 +16,9 @@ const GENERATED = new Set(['dominating', 'double_kill', 'fight', 'first_blood', 
   'ludicrous_kill', 'mega_kill', 'monster_kill', 'multi_kill', 'non_euclidean', 'payback', 'rampage', 'round_the_world', 'spree_ended', 'ultra_kill', 'unstoppable', 'wicked_sick']);
 const MULTI = ['double_kill', 'multi_kill', 'mega_kill', 'ultra_kill', 'monster_kill', 'ludicrous_kill'];
 const SPREE = ['killing_spree', 'rampage', 'dominating', 'unstoppable', 'godlike', 'wicked_sick'];
-const PRELOAD = [...GENERATED, 'prepare'];
+// match flow (match.js), sent with sys: audio only, ahead of everything; the HUD shows the text
+const SYS = ['prepare', 'cd3', 'cd2', 'cd1', 'cd1min', 'cd30sec', 'cd10', 'cd9', 'cd8', 'cd7', 'cd6', 'cd5', 'cd4', 'winner', 'lost_match', 'last_place'];
+const PRELOAD = [...GENERATED, ...SYS];
 const STALE = 2500;  // ms an event may wait in the queue
 const GAP = 120;     // ms between clips
 
@@ -113,7 +115,8 @@ function pump() {
 
 // ---------------------------------------------------------------- text
 
-function show({ key, who, mine }) {
+function show({ key, who, mine, silent }) {
+  if (silent) return false;
   if (mine) {
     if (!TEXT[key]) return false;
     const el = $('announce');
@@ -140,11 +143,12 @@ export function setAnnouncer(on) { enabled = !!on; if (!enabled) queue = []; }
 
 export function onAnnounce(msg) {
   if (!enabled || typeof msg?.key !== 'string') return;
+  if (msg.sys) return push({ key: msg.key, mine: true, silent: true, pri: 6, t: performance.now(), stale: 1500 });
   const mine = (msg.to ?? msg.who?.id) === myId();
   push({ key: msg.key, who: msg.who, mine, pri: pri(msg.key), t: performance.now(), stale: STALE });
 }
 
-// "Prepare… Fight!" once on joining the match
+// "Prepare… Fight!" when joining a match that is already running
 export function joined() {
   if (!enabled) return;
   const t = performance.now();

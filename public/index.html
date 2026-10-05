@@ -104,7 +104,88 @@
   #weapons .cd { height: 3px; background: #0008; border-radius: 2px; margin-top: 3px; overflow: hidden; }
   #weapons .cd i { display: block; height: 100%; width: 100%; background: var(--gold); }
   @media (max-width: 760px) { #weapons .slot { min-width: 0; font-size: 0; padding: 4px 8px; } #weapons .slot b { font-size: 12px; } }
-  #resume { display: none; margin-bottom: 14px; background: var(--gold); color: #1a0f20; border: 0; font: inherit; font-weight: bold; padding: 9px 18px; border-radius: 6px; cursor: pointer; }
+
+  /* lobby */
+  button.big, #enter, #ready { background: var(--gold); color: #1a0f20; border: 0; font: inherit; font-weight: bold; padding: 9px 18px; border-radius: 6px; cursor: pointer; }
+  #menu button:not(.world):not(.sw):not(.kick):not(.big):not(#enter):not(#ready) { background: #ffffff14; color: var(--ink); border: 1px solid #fff3; font: inherit; padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+  #menu button:disabled { cursor: default; }
+  .enter-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  #menu.joined .enter-row { display: none; }
+  #menu:not(.joined) #lobby { display: none; }
+  #me-line { color: var(--dim); font-size: 13px; }
+  #me-line b { color: var(--ink); }
+  #lobby h3 { margin: 0 0 8px; font-size: 13px; font-weight: normal; color: var(--dim); letter-spacing: 0.08em; text-transform: uppercase; }
+  #lobby h3 span { text-transform: none; letter-spacing: 0; color: var(--gold); margin-left: 4px; }
+  .lb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin: 14px 0; }
+  .card { background: #ffffff0a; border: 1px solid #fff2; border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  .lp { display: flex; align-items: center; gap: 6px; padding: 3px 0; font-size: 14px; }
+  .lp.me { background: #ffc23d14; border-radius: 4px; }
+  .lp b { font-weight: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lp .crown { width: 1.1em; color: var(--gold); text-align: center; }
+  .lp .st { margin-left: auto; font-size: 12px; color: var(--dim); }
+  .lp .tick { color: #7dff6b; font-style: normal; font-size: 16px; }
+  .lp .no { font-style: normal; opacity: 0.6; }
+  #lb-colors { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .sw { width: 24px; height: 24px; border-radius: 50%; border: 2px solid #0008; cursor: pointer; padding: 0; }
+  .sw.on { border-color: #fff; box-shadow: 0 0 0 2px var(--gold); }
+  .sw:disabled { opacity: 0.18; cursor: not-allowed; }
+  #lb-settings { display: grid; gap: 6px; }
+  .lset { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; }
+  .lset select { background: #0006; color: var(--ink); border: 1px solid #fff3; border-radius: 5px; font: inherit; font-size: 13px; padding: 3px 6px; max-width: 60%; }
+  .lset input { accent-color: var(--gold); width: 18px; height: 18px; }
+  .lset select:disabled, .lset input:disabled { opacity: 0.7; }
+  #lb-blurb { font-size: 12px; color: var(--dim); margin-top: 4px; }
+  #lb-chat { height: 150px; overflow-y: auto; font-size: 13px; overflow-wrap: anywhere; }
+  #lb-chat b { font-weight: normal; }
+  #lb-say { width: 100%; margin-top: 8px; background: #0006; border: 1px solid #fff3; color: var(--ink); font: inherit; font-size: 13px; padding: 6px 8px; border-radius: 6px; }
+  #lb-banner { display: none; background: #ffc23d18; border: 1px solid #ffc23d55; border-radius: 8px; padding: 8px 12px; font-size: 14px; }
+  #lb-banner b { color: var(--gold); }
+  #lobby.inmatch #lb-banner { display: block; }
+  #lb-actions, #lb-actions-match { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 16px 0 6px; }
+  #lobby.inmatch #lb-actions, #lobby:not(.inmatch) #lb-actions-match, #lobby:not(.inmatch) #lb-board { display: none; }
+  #ready { font-size: 18px; padding: 12px 34px; letter-spacing: 0.08em; }
+  #ready.on { background: #7dff6b; }
+  #lb-actions label { color: var(--dim); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  #lb-board table, #inter table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  #lb-board td, #lb-board th, #inter td, #inter th { padding: 3px 10px; text-align: right; }
+  #lb-board td:first-child, #lb-board th:first-child, #inter td:nth-child(2), #inter th:nth-child(2) { text-align: left; }
+  #lb-board th, #inter th { color: var(--dim); font-weight: normal; font-size: 12px; }
+  #lb-board b, #inter b { font-weight: normal; }
+  #lb-board tr.me, #inter tr.me { background: #ffc23d1c; }
+  #lb-board small, #inter small { color: var(--dim); margin-left: 4px; font-size: 10px; }
+  .kick { background: none; border: 1px solid #ff5a5a88; color: #ff7a7a; border-radius: 4px; cursor: pointer; font: inherit; font-size: 11px; padding: 0 5px; }
+  .world.sel { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold), 0 0 18px #ffc23d33; background: #ffc23d14; }
+  #lb-worldnote { font-size: 12px; color: var(--dim); margin: -4px 0 8px; }
+  #menu .opts { margin-top: 16px; }
+
+  /* match HUD */
+  #mtimer { top: 12px; left: 50%; transform: translateX(-50%); text-align: center; font-size: 13px; color: var(--dim); }
+  #mtimer > b { display: block; font-size: 24px; color: var(--ink); letter-spacing: 0.06em; font-variant-numeric: tabular-nums; }
+  #mtimer > b.low { color: #ff5a5a; }
+  #mtimer div b { font-weight: normal; }
+  #countdown { left: 0; right: 0; top: 36%; text-align: center; font: 900 84px/1 system-ui, sans-serif; color: var(--gold); letter-spacing: 0.08em;
+    -webkit-text-stroke: 2px #2a0800; text-shadow: 0 0 24px currentColor, 0 4px 8px #000c; animation: cdpop 1s ease-out; }
+  #countdown.fight { color: #ff6a2a; }
+  @keyframes cdpop { 0% { transform: scale(1.8); opacity: 0; } 25% { transform: scale(1); opacity: 1; } }
+  #spectating { left: 0; right: 0; bottom: 74px; text-align: center; font-size: 16px; }
+  #spectating small { display: block; font-size: 12px; color: var(--dim); margin-top: 4px; }
+  body.spec #stats, body.spec #weapons { display: none; }
+  #clickhint { left: 50%; top: 58%; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--gold); border-radius: 8px; padding: 8px 16px; color: var(--gold); display: none; pointer-events: auto; cursor: pointer; }
+
+  /* intermission */
+  #inter { position: fixed; inset: 0; z-index: 20; overflow-y: auto; padding: 16px; background: radial-gradient(circle at 50% 30%, #2a1640cc, #0b0612ee); display: flex; }
+  #inter[hidden] { display: none; }
+  #inter .box { margin: auto; max-width: 900px; width: 100%; text-align: center; }
+  #inter-title { font: 900 40px/1.1 system-ui, sans-serif; letter-spacing: 0.04em; text-shadow: 0 0 20px currentColor; margin: 0 0 4px; overflow-wrap: anywhere; }
+  #inter-count { color: var(--dim); font-size: 13px; margin-bottom: 18px; }
+  #inter-pod { display: flex; justify-content: center; align-items: flex-end; gap: 10px; margin-bottom: 22px; }
+  .pod { width: 150px; max-width: 30%; display: flex; flex-direction: column; justify-content: flex-end; }
+  .pn { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ps { font-size: 22px; font-weight: bold; margin: 2px 0 4px; }
+  .pb { background: linear-gradient(#ffc23d, #b07818); color: #1a0f20; font: 900 30px/1 system-ui, sans-serif; border-radius: 8px 8px 0 0; display: flex; align-items: center; justify-content: center; }
+  .p1 .pb { height: 110px; } .p2 .pb { height: 78px; background: linear-gradient(#e6e6f0, #8a8aa0); } .p3 .pb { height: 56px; background: linear-gradient(#e09a5a, #8a5020); }
+  #inter-table { overflow-x: auto; text-align: left; background: #ffffff0a; border: 1px solid #fff2; border-radius: 10px; padding: 10px 12px; }
+  @media (max-width: 520px) { #countdown { font-size: 56px; } #inter-title { font-size: 28px; } }
 </style>
 </head>
 <body>
@@ -126,26 +207,54 @@
 <div class="hud" id="ptitle"></div>
 <div class="hud" id="announce"></div>
 <div class="hud" id="announce-sub"></div>
+<div class="hud" id="mtimer"></div>
+<div class="hud" id="countdown"></div>
+<div class="hud" id="spectating"></div>
+<div class="hud" id="clickhint">click to play</div>
 <div id="tags"></div>
 
 <div id="menu">
   <div class="box">
     <h1>HYPO</h1>
     <div class="sub">a multiplayer shooter in non-euclidean space</div>
-    <button id="resume">▶ Resume</button>
-    <div class="top">
+    <div class="enter-row">
       <div><label for="name">your name</label><input id="name" maxlength="16" placeholder="anon"></div>
-      <details class="opts"><summary>settings</summary><div id="settings"></div></details>
+      <button id="enter">Enter the lobby ▸</button>
     </div>
-    <div class="worlds" id="worlds"></div>
+    <div id="lobby">
+      <div id="me-line">playing as <b id="me-name"></b></div>
+      <div id="lb-banner"></div>
+      <div id="lb-actions-match"></div>
+      <div id="lb-board" class="card"></div>
+      <div class="lb-grid">
+        <section class="card"><h3>players</h3><div id="lb-players"></div><div id="lb-colors"></div></section>
+        <section class="card"><h3>match <span id="lb-hostnote"></span></h3><div id="lb-settings"></div></section>
+        <section class="card"><h3>chat</h3><div id="lb-chat"></div><input id="lb-say" maxlength="160" placeholder="say something… (Enter)"></section>
+      </div>
+      <div class="worlds" id="worlds"></div>
+      <div id="lb-worldnote"></div>
+      <div id="lb-actions">
+        <button id="ready">READY</button>
+        <button id="lb-start">Start now</button>
+        <label><input type="checkbox" id="sitout"> sit this one out (spectate)</label>
+      </div>
+    </div>
+    <details class="opts"><summary>settings</summary><div id="settings"></div></details>
     <div id="keys">
       <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump (hold to bunny-hop) &nbsp; <kbd>1–5</kbd> <kbd>wheel</kbd> weapon &nbsp; <kbd>Q</kbd> last weapon &nbsp;
       <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>`</kbd> speedometer &nbsp; <kbd>Esc</kbd> this menu<br>
+      Dead or spectating: <kbd>click</kbd> / <kbd>space</kbd> next player &nbsp; <kbd>V</kbd> free-fly &nbsp; <kbd>F</kbd> eye / chase cam<br>
       One match spans every world — walk through the glowing portals to change geometry. Share this page's URL with friends on your network to play together.
     </div>
     <div id="menu-error" style="color:#ff6b6b"></div>
   </div>
 </div>
+
+<div id="inter" hidden><div class="box">
+  <div id="inter-title"></div><div id="inter-count"></div>
+  <div id="inter-pod"></div>
+  <div id="inter-table"></div>
+</div></div>
 
 <script type="module" src="game.js"></script>
 </body>
