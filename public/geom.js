@@ -358,7 +358,7 @@ export function transfer(spA, PAinv, spB, PB, M) {
 export const WALL_H = 0.55, TOWER_H = 1.86, TOWER_R = 0.12, PILLAR_R = 0.045;
 export function solidAt(sp, tiling, p, scale) {
   const h = sp.height(p);
-  if (sp.K <= 0 && h < 0) return true;
+  if (h < 0) return sp.K <= 0; // spherical: below the floor is open sky, no scenery
   const f = sp.foot(p);
   const t = tiling.tiles[tileAt(sp, tiling, f)];
   if (h < WALL_H * scale && !insideTile(sp, tiling, t, f)) return true;

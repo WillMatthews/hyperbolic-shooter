@@ -3,6 +3,7 @@ import { WEAPONS, DRONE } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, setVolume } from './audio.js';
+import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons } from './weapons.js';
 
 const $ = (id) => document.getElementById(id);
 const WHITE = [1, 1, 1];
@@ -23,7 +24,7 @@ let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let sparks = [];                            // {w, B, age, life, v, rgb}
 let pickups = {};                           // world key → [available, …]
 let pickT = 0;                              // throttles pickup requests
-let ws = null, playing = false, wantPlay = false, bulletSeq = 0;
+let ws = null, playing = false, wantPlay = false;
 const settings = { sens: 1, fov: 75, vol: 0.8 };
 
 const worldDrones = (key) => drones.get(key) || drones.set(key, new Map()).get(key);
@@ -102,9 +103,13 @@ function onMsg(msg) {
       const r = remotes.get(msg.id);
       msg.frames.forEach((b, i) =>
         bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep: msg.wep, rgb: r ? r.rgb : WHITE }));
-      if (msg.w === me.w) sfx('shot', 0.3);
+      if (msg.w === me.w) sfx(WEAPONS[msg.wep] ? msg.wep : 'shot', 0.3);
       break;
     }
+    case 'boom':
+    case 'rail':
+      onWeaponMsg(msg);
+      break;
     case 'gone':
       bullets = bullets.filter((b) => b.bid !== msg.bid);
       break;
@@ -169,16 +174,6 @@ function camera() {
 }
 const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
 
-function fire() {
-  const wep = WEAPONS[me.wep], sp = view.sp, sc = view.W.scale;
-  me.fireT = wep.cooldown;
-  const B = sp.renorm(mul(mul(camera(), sp.trans(0, 0.05 * sc)), sp.trans(2, -0.12 * sc)));
-  const bid = `${myId}:${bulletSeq++}`;
-  bullets.push({ w: me.w, B, age: 0, owner: myId, bid: `${bid}.0`, wep: me.wep, rgb: hexRGB(myColor) });
-  net({ t: 'shot', w: me.w, wep: me.wep, frames: [Array.from(B)], bid });
-  sfx('shot');
-}
-
 function explode(w, M, rgb, n = 18) {
   const v = getWorld(w), sp = v.sp;
   for (let i = 0; i < n; i++) {
@@ -220,6 +215,7 @@ function update(dt) {
     if (firing && me.fireT <= 0) fire();
   }
   me.fireT -= dt;
+  updateWeapons(dt);
   const sp = view.sp, d = view.dim;
   sp.planeFix(me.M);
   me.vy -= d.grav * dt;
@@ -235,6 +231,7 @@ function update(dt) {
   const myC = centerOf(view, me.M, me.y);
   for (const b of bullets) {
     const v = getWorld(b.w), bsp = v.sp, sc = v.W.scale, wep = WEAPONS[b.wep] || WEAPONS.rifle;
+    if (wep.splash) { stepRocket(b, dt); continue; }
     b.B = bsp.renorm(mul(b.B, bsp.trans(2, -wep.speed * sc * dt)));
     b.age += dt;
     const bp = pos(b.B);
@@ -312,6 +309,7 @@ function renderWorld(v, V, sign, clip = null) {
   v.drawPickups(pickups[v.key], performance.now() / 1000);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   for (const s of sparks) if (s.w === v.key) draw(m.bullet, s.B, s.rgb, { glow: 1 });
+  drawWeaponFx(v);
 }
 
 let V = null;
@@ -324,6 +322,7 @@ function render() {
   gl.enable(gl.DEPTH_TEST);
   V = view.sp.inv(camera());
   for (const sign of W.K > 0 ? [1, -1] : [1]) renderWorld(view, V, sign);
+  drawWeapons();
   drawHUD();
 }
 
@@ -472,6 +471,11 @@ function frame(now) {
 if (!gl || !main) $('menu-error').textContent = 'This game needs WebGL2.';
 else {
   setVolume(settings.vol);
+  initWeapons({
+    get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
+    get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
+    remotes, worldDrones, net, camera, centerOf, flash, explode,
+  });
   refreshMenu();
   const auto = new URLSearchParams(location.search).get('world');
   if (auto && WORLDS[auto]) start(auto);
@@ -479,4 +483,5 @@ else {
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, drones, remotes, keys, net, enterWorld, getWorld, mul, pos };
+window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, drones, remotes, keys, net, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+  step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };

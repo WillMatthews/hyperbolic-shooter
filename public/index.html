@@ -48,6 +48,14 @@
   .world .n { font-size: 12px; margin-top: 10px; color: #7dff6b; }
   #keys { color: var(--dim); font-size: 12px; margin-top: 22px; line-height: 1.8; }
   #keys kbd { border: 1px solid #fff4; border-radius: 4px; padding: 0 5px; color: var(--ink); }
+  #weapons { bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; }
+  #weapons .slot { background: var(--panel); border: 1px solid #fff2; border-radius: 6px; padding: 4px 9px 5px; font-size: 12px; color: var(--dim); min-width: 112px; white-space: nowrap; }
+  #weapons .slot b { color: var(--ink); margin-right: 2px; }
+  #weapons .slot.on { border-color: var(--gold); color: var(--ink); background: rgba(60, 36, 20, 0.8); }
+  #weapons .slot.on b { color: var(--gold); }
+  #weapons .cd { height: 3px; background: #0008; border-radius: 2px; margin-top: 3px; overflow: hidden; }
+  #weapons .cd i { display: block; height: 100%; width: 100%; background: var(--gold); }
+  @media (max-width: 760px) { #weapons .slot { min-width: 0; font-size: 0; padding: 4px 8px; } #weapons .slot b { font-size: 12px; } }
   #resume { display: none; margin-bottom: 14px; background: var(--gold); color: #1a0f20; border: 0; font: inherit; font-weight: bold; padding: 9px 18px; border-radius: 6px; cursor: pointer; }
 </style>
 </head>
@@ -59,6 +67,7 @@
 <canvas class="hud" id="minimap" width="380" height="380"></canvas>
 <div class="hud" id="feed"></div>
 <div class="hud" id="stats"><span id="score"></span><div id="hpbar"><div id="hpfill"></div></div></div>
+<div class="hud" id="weapons"></div>
 <div class="hud" id="status">offline</div>
 <div class="hud" id="scores"></div>
 <div class="hud" id="flash"></div>
@@ -73,7 +82,7 @@
     <input id="name" maxlength="16" placeholder="anon">
     <div class="worlds" id="worlds"></div>
     <div id="keys">
-      <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump &nbsp;
+      <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump &nbsp; <kbd>1–4</kbd> <kbd>wheel</kbd> weapon &nbsp; <kbd>Q</kbd> last weapon &nbsp;
       <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>Esc</kbd> this menu<br>
       Each geometry is its own room — share this page's URL with friends on your network to play together.
     </div>
