@@ -1,6 +1,7 @@
 import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
 import { ARSENAL, ITEMS, newKit, useful, propSig, bodyY } from './shared.js';
-import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
+import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen, R } from './render.js';
+import { postBegin, postEnd, postInfo } from './post.js';
 import { clearFx, gibs } from './fx.js';
 import { getWorld, builtWorlds } from './world.js';
 import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
@@ -36,7 +37,7 @@ let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let pickups = {};                           // world key → [available, …] per layout item site
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
-const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1, feed: 0, netgraph: 0, move: 0 };
+const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1, feed: 0, netgraph: 0, move: 0, bloom: 1 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
 const FOLLOW_T = 2.5;                       // s after the death cam, watching, before respawning anyway
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
@@ -492,27 +493,59 @@ function renderWorld(v, V, sign, clip = null) {
   const m = v.meshes, sp = v.sp, sc = v.W.scale;
   const hide = (me.spec || me.dead) && hiddenId();
   for (const [id, r] of remotes)
-    if (r.M && r.w === v.key && !r.dead && id !== hide) { const [F, tint, glow] = avatarPose(v, r); draw(r.crouch ? m.avatarCrouch : m.avatar, F, tint, { glow }); }
-  if (sign < 0 && v === view && !clip && !me.dead && !me.spec) draw(me.crouch ? m.avatarCrouch : m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
+    if (r.M && r.w === v.key && !r.dead && id !== hide) { const [F, tint, glow] = avatarPose(v, r); v.drawAvatar(F, tint, { crouch: r.crouch, glow }); }
+  if (sign < 0 && v === view && !clip && !me.dead && !me.spec) v.drawAvatar(mul(me.M, sp.trans(1, me.y)), hexRGB(myColor), { crouch: me.crouch });
   v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   drawWeaponFx(v);
 }
 
-let V = null;
+let V = null, postSamples = 0; // 0: FXAA in the composite, 4: MSAA + resolve, -1: no post (hypo.postSamples)
+// frame timing (hypo.perf()): per-frame ms for update, render sections
+const PF = { on: false, rows: [], t: 0, q: [] };
+// GPU time per frame from timer queries, filled in when the results arrive
+const tq = gl?.getExtension('EXT_disjoint_timer_query_webgl2');
+const gpuPoll = () => {
+  PF.q = PF.q.filter(([q, r]) => {
+    if (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) return true;
+    if (!gl.getParameter(tq.GPU_DISJOINT_EXT)) r.gpu = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6;
+    gl.deleteQuery(q);
+    return false;
+  });
+};
+function gpuBegin(row) {
+  if (!tq) return;
+  gpuPoll();
+  const q = gl.createQuery();
+  gl.beginQuery(tq.TIME_ELAPSED_EXT, q);
+  PF.q.push([q, row]);
+}
+const gpuEnd = () => tq && gl.endQuery(tq.TIME_ELAPSED_EXT);
+const mark = (k) => { if (!PF.on) return; const n = performance.now(); PF.cur[k] = (PF.cur[k] || 0) + n - PF.t; PF.t = n; };
 function render() {
+  if (PF.on) PF.t = performance.now();
   const [w, h] = resize();
   setFov(settings.fov, w, h);
   const W = view.W;
+  // bloom on: through post.js; off: straight to the canvas (its own MSAA) when
+  // the page loaded that way, else post.js with AA only
+  const post = postSamples >= 0 && (settings.bloom || !gl.getContextAttributes().antialias) && postBegin(w, h, postSamples);
+  R.boost = post && settings.bloom ? 1.7 : 1;
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
   const C = camera();
   V = view.sp.inv(C);
   drawSky(view, C, V);
   for (const sign of W.K > 0 ? [1, -1] : [1]) renderWorld(view, V, sign);
+  mark('world');
   renderPortals(view, C, V, renderWorld);
+  mark('portals');
   if (!me.spec) drawWeapons();
+  mark('weapons');
+  if (post) postEnd(settings.bloom ? 0.85 : 0);
+  mark('post');
   drawHUD(C);
+  mark('hud');
 }
 
 // ---------------------------------------------------------------- HUD
@@ -528,7 +561,12 @@ function mapXY(p) {
   return [(p[0] / d) * k, (p[2] / d) * k];
 }
 
+let mmT = 0;
 function drawMinimap() {
+  // ~20 Hz is plenty, and the tile-edge loop below allocates nothing
+  const now = performance.now();
+  if (now - mmT < 50) return;
+  mmT = now;
   const S = 190, Rr = S / 2 - 4, sp = view.sp, W = view.W;
   mm.setTransform(2, 0, 0, 2, 0, 0);
   mm.clearRect(0, 0, S, S);
@@ -543,14 +581,23 @@ function drawMinimap() {
   mm.strokeStyle = 'rgba(255,244,220,0.45)';
   mm.lineWidth = 0.8;
   mm.beginPath();
+  const k = W.K > 0 ? 0.42 : 1;
   for (const t of view.T.tiles) {
     if (sp.dist(pos(t.M), here) > W.mapR) continue;
     for (const seg of t.edges) {
-      let prev = null;
+      let px = 0, py = 0, prev = false;
       for (const pt of seg) {
-        const s = toS(pt);
-        if (s && prev) { mm.moveTo(prev[0], prev[1]); mm.lineTo(s[0], s[1]); }
-        prev = s;
+        // mapXY(Vp·pt) inlined
+        const x = Vp[0] * pt[0] + Vp[4] * pt[1] + Vp[8] * pt[2] + Vp[12] * pt[3];
+        const z = Vp[2] * pt[0] + Vp[6] * pt[1] + Vp[10] * pt[2] + Vp[14] * pt[3];
+        const w = Vp[3] * pt[0] + Vp[7] * pt[1] + Vp[11] * pt[2] + Vp[15] * pt[3];
+        let mx, my, ok = true;
+        if (W.K === 0) { mx = x / w / W.mapR; my = z / w / W.mapR; }
+        else { const d = 1 + w; ok = d >= 0.05; mx = (x / d) * k; my = (z / d) * k; }
+        if (!ok) { prev = false; continue; }
+        const sx = S / 2 + mx * Rr, sy = S / 2 + my * Rr;
+        if (prev) { mm.moveTo(px, py); mm.lineTo(sx, sy); }
+        px = sx; py = sy; prev = true;
       }
     }
   }
@@ -710,12 +757,21 @@ document.addEventListener('pointerlockchange', () => {
   if (wantPlay) { playing = false; wantPlay = false; firing = false; document.body.classList.remove('playing'); showMenu(); }
 });
 
+function tick(dt) {
+  const t0 = performance.now();
+  if (PF.on) { PF.cur = { gap: t0 - (PF.last || t0) }; PF.last = t0; PF.t = t0; gpuBegin(PF.cur); }
+  update(dt);
+  mark('update');
+  render();
+  if (PF.on) { PF.cur.total = performance.now() - t0; PF.rows.push(PF.cur); gpuEnd(); }
+}
+
 let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   netgraph.frame(now, clock);
-  if (me) { update(dt); render(); }
+  if (me) tick(dt);
   requestAnimationFrame(frame);
 }
 
@@ -754,4 +810,17 @@ window.hypo = { lobby: lobby.M, spec, clock, serverNow: () => clock.serverNow(),
   vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me), ground: !!me.ground, crouch: !!me.crouch, slide: Math.max(0, me.slideT || 0), style: me.style || 'vq3' }),
   flinch, marks,
   knock: (from, strength) => applyKnock(view, me, from, strength),
-  step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };
+  step(dt = 1 / 60, n = 1) { for (let i = 1; i < n; i++) update(dt); tick(dt); },
+  // hypo.perf(true) starts recording; hypo.perf() stops and returns p50/p90/p99/max ms per section (gpu from timer queries)
+  get pf() { return PF; }, postInfo, set postSamples(n) { postSamples = n; },
+  perf(start) {
+    if (start) { PF.on = true; PF.rows = []; PF.last = 0; PF.heap = performance.memory?.usedJSHeapSize; return 'recording'; }
+    PF.on = false;
+    if (tq) gpuPoll();
+    const out = {}, q = (a, f) => +a[Math.min(a.length - 1, Math.floor(a.length * f))].toFixed(2);
+    for (const k of new Set(PF.rows.flatMap(Object.keys))) {
+      const a = PF.rows.filter((r) => k in r || k !== 'gpu').map((r) => r[k] || 0).sort((x, y) => x - y);
+      out[k] = { p50: q(a, 0.5), p90: q(a, 0.9), p99: q(a, 0.99), max: q(a, 1) };
+    }
+    return { n: PF.rows.length, ...out };
+  } };
