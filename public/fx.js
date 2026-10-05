@@ -11,7 +11,7 @@ import { mul } from './geom.js';
 import { gl, program, main, R } from './render.js';
 import { getWorld } from './world.js';
 
-const TAU = 2 * Math.PI;
+const TAU = 2 * Math.PI, NO_CLIP = [0, 0, 0, 0];
 
 const VS = `#version 300 es
 layout(location=0) in vec4 aPos;
@@ -34,26 +34,31 @@ const FS = `#version 300 es
 precision highp float;
 in vec4 vCol; in float vDist; in float vClip;
 uniform vec3 uSky;
-uniform float uFog, uAdd, uClipOn;
+uniform float uFog, uAdd, uClipOn, uBoost;
 out vec4 o;
 void main() {
   if (uClipOn > 0.5 && vClip < 0.0) discard;
   float f = 1.0 - exp(-vDist * uFog);
-  o = uAdd > 0.5 ? vec4(vCol.rgb * vCol.a * (1.0 - 0.7 * f), 1.0) : vec4(mix(vCol.rgb, uSky, f), vCol.a);
+  o = uAdd > 0.5 ? vec4(vCol.rgb * vCol.a * (1.0 - 0.7 * f) * uBoost, 1.0) : vec4(mix(vCol.rgb, uSky, f), vCol.a);
 }`;
 
-let prog = null, vao = null, vbo = null;
-function setup() {
-  prog = program(VS, FS, ['uK', 'uSign', 'uDepthMax', 'uProj', 'uClip', 'uSky', 'uFog', 'uAdd', 'uClipOn']);
-  vao = gl.createVertexArray();
-  gl.bindVertexArray(vao);
-  vbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+let prog = null;
+// one buffer per batch, so a pass that reuses the batches needn't upload them again
+function gpuBatch(B) {
+  B.vao = gl.createVertexArray();
+  gl.bindVertexArray(B.vao);
+  B.vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, B.vbo);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
   gl.enableVertexAttribArray(1);
   gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
   gl.bindVertexArray(null);
+}
+function setup() {
+  prog = program(VS, FS, ['uK', 'uSign', 'uDepthMax', 'uProj', 'uClip', 'uSky', 'uFog', 'uAdd', 'uClipOn', 'uBoost']);
+  gpuBatch(glowB);
+  gpuBatch(smokeB);
 }
 
 // ---------------------------------------------------------------- geometry (camera space)
@@ -270,15 +275,21 @@ export function updateFx(dt) {
 export function clearFx() { list = []; beams.clear(); }
 
 // Draw world v's effects; extra(e) may add per-pass items (e.blob, e.ribbon).
-// Call at the end of a world pass, after beginPass.
+// Call at the end of a world pass, after beginPass. The geometry is built in
+// camera space, so the spherical long-way pass (same view matrix) reuses the
+// batches already uploaded for the short way instead of rebuilding them.
+let built = { V: null, v: null };
 export function drawFx(v, extra) {
   if (!prog) setup();
-  const sp = v.sp, sc = v.W.scale;
-  glowB.n = smokeB.n = 0;
-  const e = { glow: glowB, smoke: smokeB, blob: (B, p, r, col, al, spin) => blob(B, sp, p, r, col, al, spin), ribbon: (B, pts, w, col, al) => ribbon(B, sp, pts, w, col, al) };
-  for (const x of list) if (x.w === v.key) x.draw(e, x.age / x.life);
-  for (const b of beams.values()) if (b.w === v.key) drawBeam(e, sp, sc, b);
-  extra?.(e);
+  const sp = v.sp, sc = v.W.scale, reuse = built.V === R.V && built.v === v;
+  if (!reuse) {
+    glowB.n = smokeB.n = 0;
+    const e = { glow: glowB, smoke: smokeB, blob: (B, p, r, col, al, spin) => blob(B, sp, p, r, col, al, spin), ribbon: (B, pts, w, col, al) => ribbon(B, sp, pts, w, col, al) };
+    for (const x of list) if (x.w === v.key) x.draw(e, x.age / x.life);
+    for (const b of beams.values()) if (b.w === v.key) drawBeam(e, sp, sc, b);
+    extra?.(e);
+    built = { V: R.V, v };
+  }
   if (!glowB.n && !smokeB.n) return;
   const { U } = prog, W = v.W;
   gl.useProgram(prog.p);
@@ -286,12 +297,11 @@ export function drawFx(v, extra) {
   gl.uniform1f(U.uSign, R.sign);
   gl.uniform1f(U.uDepthMax, W.depthMax);
   gl.uniform2fv(U.uProj, R.proj);
-  gl.uniform4fv(U.uClip, R.clip || [0, 0, 0, 0]);
+  gl.uniform4fv(U.uClip, R.clip || NO_CLIP);
   gl.uniform1f(U.uClipOn, R.clip ? 1 : 0);
   gl.uniform3fv(U.uSky, W.sky);
   gl.uniform1f(U.uFog, W.fog);
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.uniform1f(U.uBoost, R.boost);
   gl.enable(gl.BLEND);
   gl.depthMask(false);
   for (const [B, add] of [[smokeB, 0], [glowB, 1]]) {
@@ -299,7 +309,8 @@ export function drawFx(v, extra) {
     gl.uniform1f(U.uAdd, add);
     if (add) gl.blendFunc(gl.ONE, gl.ONE);
     else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.bufferData(gl.ARRAY_BUFFER, B.a.subarray(0, B.n * 8), gl.STREAM_DRAW);
+    gl.bindVertexArray(B.vao);
+    if (!reuse) { gl.bindBuffer(gl.ARRAY_BUFFER, B.vbo); gl.bufferData(gl.ARRAY_BUFFER, B.a.subarray(0, B.n * 8), gl.STREAM_DRAW); }
     gl.drawArrays(gl.TRIANGLES, 0, B.n);
   }
   gl.depthMask(true);

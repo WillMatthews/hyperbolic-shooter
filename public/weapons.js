@@ -557,16 +557,23 @@ export function drawWeaponFx(v) {
 }
 
 // First-person gun (camera space, over a cleared depth buffer) and the weapon bar.
+let slots = null;
 export function drawWeapons() {
   const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, m = fxMeshes(v), look = LOOK[me.wep];
-  for (const el of document.querySelectorAll('#weapons .slot')) {
-    const key = el.dataset.k, n = me.has[key] ? String(me.ammo[key] ?? 0) : '';
-    el.classList.toggle('on', key === me.wep);
-    el.classList.toggle('no', !me.has[key]);
-    el.classList.toggle('dry', !!me.has[key] && !(me.ammo[key] > 0));
-    const am = el.querySelector('.am');
-    if (am.textContent !== n) am.textContent = n;
-    el.lastChild.firstChild.style.width = `${100 * (1 - Math.max(0, cd[key]) / ARSENAL[key].cooldown)}%`;
+  // the bar: DOM writes only when something changed (style writes each frame cost layout time)
+  slots ||= [...document.querySelectorAll('#weapons .slot')].map((el) => ({ el, am: el.querySelector('.am'), bar: el.lastChild.firstChild, st: '', w: '' }));
+  for (const s of slots) {
+    const key = s.el.dataset.k, n = me.has[key] ? String(me.ammo[key] ?? 0) : '';
+    const st = `${key === me.wep}${!me.has[key]}${!!me.has[key] && !(me.ammo[key] > 0)}`;
+    if (st !== s.st) {
+      s.st = st;
+      s.el.classList.toggle('on', key === me.wep);
+      s.el.classList.toggle('no', !me.has[key]);
+      s.el.classList.toggle('dry', !!me.has[key] && !(me.ammo[key] > 0));
+    }
+    if (s.am.textContent !== n) s.am.textContent = n;
+    const w = `${Math.round(100 * (1 - Math.max(0, cd[key]) / ARSENAL[key].cooldown))}%`;
+    if (w !== s.w) { s.w = w; s.bar.style.width = w; }
   }
   if (me.dead) return;
   gl.clear(gl.DEPTH_BUFFER_BIT);

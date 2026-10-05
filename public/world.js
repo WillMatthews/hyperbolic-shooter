@@ -27,14 +27,29 @@ export class WorldView {
     // gameplay dimensions in this world's curvature units
     this.dim = Object.fromEntries(Object.entries(PLAYER).map(([k, v]) => [k, k === 'maxHp' ? v : v * sc]));
     this.meshes = this.buildMeshes();
+    this.hullC = [0, 0.15 * sc, 0];
     for (const p of this.L.portals) { p.glow = portalGlow(WORLDS[p.dest]); p.film = p.glow.map((x) => x * 0.6); }
+    this.accent = portalGlow(this.W).map((x) => x * 0.9);
+  }
+
+  // A player: an emissive outline hull a few pixels wide at any range (capped
+  // near the body's size), then the body with its glowing band and visor.
+  drawAvatar(M, rgb) {
+    const sp = this.sp, sc = this.W.scale, Q = mul(R.V, M);
+    const d = sp.dist([Q[12], Q[13], Q[14], Q[15]], ORIGIN);
+    const w = Math.min(0.06 * sc, Math.max(0.007 * sc, 0.004 * Math.abs(sp.S(d))));
+    draw(this.meshes.avatar, M, rgb, { mat: 'outline', hull: w, hullC: this.hullC });
+    draw(this.meshes.avatar, M, rgb, { mat: 'avatar' });
   }
 
   buildMeshes() {
     const { sp, T, W } = this, sc = W.scale, p = T.p;
     const tile = new Builder(sp);
     const sub = W.K > 0 ? 12 : p > 6 ? 8 : 6;
-    for (let k = 0; k < p; k++) tile.geoTri(ORIGIN, T.localVerts[(k + p - 1) % p], T.localVerts[k], WHITE, sub);
+    for (let k = 0; k < p; k++) {
+      // aFace for the floor material: wedge k (wall and corner AO), corner barycentrics (seams)
+      tile.geoTri(ORIGIN, T.localVerts[(k + p - 1) % p], T.localVerts[k], WHITE, sub, (q, a, u, v) => [k, 0, u, v]);
+    }
 
     // boundary walls, one mesh per set of open edges
     const walls = new Map();
@@ -42,15 +57,23 @@ export class WorldView {
       const mask = t.nb.reduce((m, j, k) => (j < 0 ? m | (1 << k) : m), 0);
       t.wallMask = mask;
       if (!mask || walls.has(mask)) continue;
-      const b = new Builder(sp), nt = 8, ny = 3, H = WALL_H * sc;
+      const b = new Builder(sp), nt = 8, H = WALL_H * sc, hs = [0, (H - 0.05 * sc) / 2, H - 0.05 * sc, H];
       for (let k = 0; k < p; k++) {
         if (!(mask & (1 << k))) continue;
-        const Va = T.localVerts[(k + p - 1) % p], Vb = T.localVerts[k];
-        const pt = (i, j) => sp.lift(sp.norm(Va.map((x, r) => x + (Vb[r] - x) * (i / nt))), (H * j) / ny);
+        const Va = T.localVerts[(k + p - 1) % p], Vb = T.localVerts[k], len = sp.dist(Va, Vb);
+        const mid = sp.log(sp.norm(Va.map((x, r) => x + Vb[r]))), mn = Math.hypot(mid[0], mid[2]);
+        const nrm = [-mid[0] / mn, 0, -mid[2] / mn]; // faces into the tile
+        const pt = (i, j) => {
+          const f = sp.norm(Va.map((x, r) => x + (Vb[r] - x) * (i / nt))), l = sp.log(f);
+          return [sp.lift(f, hs[j]), [l[0], hs[j], l[2]], [sp.dist(Va, f), hs[j], len, H]];
+        };
         for (let i = 0; i < nt; i++)
-          for (let j = 0; j < ny; j++) {
-            const col = j === ny - 1 ? [0.55, 0.5, 0.6] : [0.82, 0.78, 0.86].map((x) => x * (0.9 + 0.1 * ((i + j) % 2)));
-            for (const [a, c] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j], [i + 1, j + 1], [i, j + 1]]) b.push(pt(a, c), col, 1);
+          for (let j = 0; j < 3; j++) {
+            const col = j === 2 ? [0.55, 0.5, 0.6] : [0.8, 0.76, 0.84];
+            for (const [a, c] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j], [i + 1, j + 1], [i, j + 1]]) {
+              const [q, l, f] = pt(a, c);
+              b.push(q, col, 1, l, nrm, f);
+            }
           }
       }
       walls.set(mask, b.mesh());
@@ -60,9 +83,10 @@ export class WorldView {
     pillar.box(-0.035, 0.035, 0, 0.45, -0.035, 0.035, [0.95, 0.92, 0.85], 3);
     pillar.box(-0.06, 0.06, 0.45, 0.5, -0.06, 0.06, [1, 0.8, 0.35]);
 
-    const tower = new Builder(sp, sc);
-    tower.box(-0.09, 0.09, 0, 1.7, -0.09, 0.09, [0.92, 0.9, 0.95], 8);
+    const tower = new Builder(sp, sc), towerGlow = new Builder(sp, sc);
+    tower.box(-0.09, 0.09, 0, 1.7, -0.09, 0.09, [0.8, 0.82, 0.88], 8);
     tower.box(-0.16, 0.16, 1.7, 1.86, -0.16, 0.16, [1, 0.75, 0.3], 2);
+    for (const y of [0.62, 1.5]) towerGlow.box(-0.094, 0.094, y, y + 0.025, -0.094, 0.094, WHITE, 2, { unlit: true });
 
     const avatar = new Builder(sp, sc);
     avatar.box(-0.07, 0.07, 0, 0.2, -0.05, 0.05, WHITE, 2);
@@ -158,7 +182,7 @@ export class WorldView {
     }
 
     return {
-      tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
+      tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(), towerGlow: towerGlow.mesh(),
       avatar: avatar.mesh(), bullet: bullet.mesh(), orb, mega, pad: pad.mesh(),
       jacket: jacket.mesh(), ammo: ammo.mesh(), ammoGlow: ammoGlow.mesh(), base: base.mesh(),
       arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
@@ -171,11 +195,12 @@ export class WorldView {
     const { T, W, meshes } = this;
     const cull = W.K <= 0 ? 1 : 0;
     for (const t of T.tiles) {
-      draw(meshes.tile, t.M, W.palette[t.color], { lines: 1, cull: cull && T.r });
-      if (t.wallMask) draw(meshes.walls.get(t.wallMask), t.M, WHITE, { cull: cull && T.r });
+      draw(meshes.tile, t.M, W.palette[t.color], { lines: 1, cull: cull && T.r, mat: 'floor', ao: { wall: t.wallMask, tower: t.tower } });
+      if (t.wallMask) draw(meshes.walls.get(t.wallMask), t.M, WHITE, { cull: cull && T.r, mat: 'stone' });
     }
-    for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull });
-    for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2 });
+    for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull, mat: 'metal' });
+    for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2, mat: 'metal' });
+    for (const m of meshes.towers) draw(meshes.towerGlow, m, this.accent, { cull: cull * 2, glow: 1 });
     const g = 0.75 + 0.25 * Math.sin(performance.now() / 160);
     for (const p of this.L.pads) draw(meshes.pad, p.M, [1, 0.55 * g + 0.3, 0.2 * g], { glow: 1, cull });
     this.drawPortals();
@@ -186,7 +211,7 @@ export class WorldView {
   drawPortals() {
     const { meshes } = this, cull = this.W.K <= 0 ? 1 : 0, film = R.clip || R.sign < 0;
     for (const p of this.L.portals) {
-      draw(meshes.arch, p.P, WHITE, { cull });
+      draw(meshes.arch, p.P, WHITE, { cull, mat: 'stone' });
       draw(meshes.rim, p.P, p.glow, { glow: 1, cull });
       if (film && p !== R.skip) draw(meshes.opening, p.P, p.film, { glow: 1, cull });
     }
@@ -205,7 +230,7 @@ export class WorldView {
       const F = mul(mul(s.M, sp.trans(1, h)), sp.rot(0, 2, t * 1.6 + s.id));
       if (it.type === 'health') draw(s.kind === 'mh' ? m.mega : m.orb, mul(F, sp.rot(1, 2, 0.35)), s.kind === 'mh' ? [g, g, 1] : [g, 1, g], { glow: 1, ...cull });
       else if (it.type === 'armor') draw(m.jacket, F, rgb.map((x) => x * (0.9 + 0.2 * g)), cull);
-      else if (it.type === 'ammo') { draw(m.ammo, F, WHITE, cull); draw(m.ammoGlow, F, rgb.map((x) => x * g), { glow: 1, ...cull }); }
+      else if (it.type === 'ammo') { draw(m.ammo, F, WHITE, { ...cull, mat: 'metal' }); draw(m.ammoGlow, F, rgb.map((x) => x * g), { glow: 1, ...cull }); }
       else {
         const gm = gun(this, it.wep), G = mul(F, sp.trans(2, gm.mid));
         draw(gm.body, G, WHITE, cull);

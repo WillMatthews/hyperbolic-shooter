@@ -314,9 +314,15 @@ export function buildTiling(world) {
 
 // Is a floor point inside the arena (i.e. on some tile we built)?
 export function tileAt(sp, tiling, pt) {
+  // nearest by a score monotonic in distance (no acosh, no allocation; hot in solidAt)
   let best = 0, bd = Infinity;
-  for (let i = 0; i < tiling.tiles.length; i++) {
-    const d = sp.dist(pos(tiling.tiles[i].M), pt);
+  const [x, y, z, w] = pt, K = sp.K, ts = tiling.tiles;
+  for (let i = 0; i < ts.length; i++) {
+    const M = ts[i].M;
+    let d;
+    if (K < 0) d = M[15] * w - M[12] * x - M[13] * y - M[14] * z;
+    else if (K > 0) d = -(M[12] * x + M[13] * y + M[14] * z + M[15] * w);
+    else { const a = M[12] / M[15] - x / w, b = M[13] / M[15] - y / w, c = M[14] / M[15] - z / w; d = a * a + b * b + c * c; }
     if (d < bd) { bd = d; best = i; }
   }
   return best;
@@ -360,6 +366,7 @@ export const WALL_H = 0.55, TOWER_H = 1.86, TOWER_R = 0.12, PILLAR_R = 0.045;
 export function solidAt(sp, tiling, p, scale) {
   const h = sp.height(p);
   if (h < 0) return sp.K <= 0; // spherical: below the floor is open sky, no scenery
+  if (h >= TOWER_H * scale) return false; // above all scenery
   const f = sp.foot(p);
   const t = tiling.tiles[tileAt(sp, tiling, f)];
   if (h < WALL_H * scale && !insideTile(sp, tiling, t, f)) return true;
