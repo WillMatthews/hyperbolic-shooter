@@ -180,6 +180,15 @@ function tick(dt) {
 }
 setInterval(() => tick(TICK), TICK * 1000);
 
+// Drop connections that vanished without a close (sleeping laptops, killed tabs).
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.alive) { ws.terminate(); continue; }
+    ws.alive = false;
+    ws.ping();
+  }
+}, 10000);
+
 // ---------------------------------------------------------------- http + ws
 
 const server = http.createServer(async (req, res) => {
@@ -206,6 +215,8 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ server, path: '/ws' });
 wss.on('connection', (ws) => {
+  ws.alive = true;
+  ws.on('pong', () => (ws.alive = true));
   let me = null;
   ws.on('message', (raw) => {
     let msg;
