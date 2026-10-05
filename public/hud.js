@@ -194,10 +194,11 @@ export function toggleSpeedo() {
   speedoOn = !speedoOn;
   try { localStorage.setItem('hypo-speedo', speedoOn ? '1' : '0'); } catch { /* storage blocked */ }
 }
-export function speedo(qu) {
-  const el = $('speedo');
-  el.style.display = speedoOn ? 'block' : 'none';
-  if (speedoOn) el.textContent = `${Math.round(qu)} ups`;
+// force: shown whatever the toggle says (the tutorial's movement station)
+export function speedo(qu, force = false) {
+  const el = $('speedo'), on = speedoOn || force;
+  el.style.display = on ? 'block' : 'none';
+  if (on) el.textContent = `${Math.round(qu)} ups`;
 }
 
 export function shield(a) { $('shield').style.opacity = a; }

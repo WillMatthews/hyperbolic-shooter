@@ -19,6 +19,10 @@ import { applyRules, rulesOf, INF_AMMO } from './modes.js';
 import { initAnnouncer, onAnnounce, setAnnouncer, joined, announcerDebug } from './announcer.js';
 import { pmove, applyKnock, speedQu, eyeHeight, STYLES } from './movement.js';
 import { createClock, sample, trim, lean, r6 } from './netcode.js';
+import * as tut from './tutorial.js';
+
+const TUT = tut.T;
+const frozen = () => !TUT.on && lobby.frozen(); // the tutorial ignores the server's match phases
 
 const $ = (id) => document.getElementById(id);
 const WHITE = [1, 1, 1];
@@ -99,6 +103,7 @@ function die(msg) {
 // from, used when the attacker isn't standing in my world (or for splash).
 function takeHit(msg, from, amount = 0.6) {
   if (me.dead || protT > 0) return false;
+  if (TUT.on) tut.tutDamage(me, msg.dmg);
   net(msg);
   hurt(msg.by, msg.wep, amount, from);
   return true;
@@ -115,6 +120,7 @@ function hurt(by, wep, amount, from) {
 // coloured by damage, beep pitched by it (plus a ding for a headshot), the
 // victim flinches, floating number. The server's 'hc' for it is then skipped.
 function confirmHit(id, dmg, p, head = false) {
+  if (TUT.on) tut.tutHit(id, me.wep);
   marks.onHit(dmg, head);
   localHitT = performance.now();
   sfx('hit', 1, 0, dmg);
@@ -160,6 +166,7 @@ function connect() {
 }
 // hitscan claims carry the render time they were judged at, for lag compensation
 const net = (msg) => {
+  if (TUT.on) return false; // the tutorial is offline
   if (msg.t === 'fire' && msg.rt == null) msg.rt = Math.round(clock.renderTime());
   return ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
 };
@@ -168,7 +175,9 @@ const geoOf = (w) => WORLDS[w] && { sp: getWorld(w).sp, sc: WORLDS[w].scale };
 // messages that make sense before I'm in the match
 const LOBBY_MSGS = new Set(['welcome', 'lobby', 'spawn', 'spectate', 'chat', 'feed', 'pong']);
 function onMsg(msg) {
-  if (!me && !LOBBY_MSGS.has(msg.t)) return;
+  if ((!me || TUT.on) && !LOBBY_MSGS.has(msg.t)) return;
+  // a match starting with me in it pulls me out of the tutorial
+  if (TUT.on && (msg.t === 'spawn' || msg.t === 'spectate')) { if (msg.re) return; quitTutorial(); }
   switch (msg.t) {
     case 'welcome':
       myId = msg.id; myColor = msg.color;
@@ -269,13 +278,10 @@ function onMsg(msg) {
     case 'leave':
       remotes.delete(msg.id);
       break;
-    case 'picked': {
+    case 'picked':
       if (pickups[msg.w]) pickups[msg.w][msg.id] = false;
-      const it = ITEMS[msg.kind];
-      flash(0.5, it?.type === 'armor' ? (msg.kind === 'ra' ? '#ff4a3a' : '#ffd23a') : msg.kind === 'mh' ? '#4a8cff' : it?.type === 'health' ? '#5cff8a' : '#fff2c0');
-      sfx(itemSound(msg.kind));
+      onPicked(msg.kind);
       break;
-    }
     case 'inv': {
       // my inventory, from the server: on pickups, armour damage, respawn, rejected shots
       const had = me.has;
@@ -312,6 +318,7 @@ addEventListener('keydown', (e) => {
   if (document.activeElement?.tagName === 'INPUT') return;
   if (e.code === 'Backquote' && !e.repeat) hud.toggleSpeedo();
   if (e.code === 'KeyN' && !e.repeat) setSetting('netgraph', settings.netgraph ? 0 : 1);
+  if (TUT.on && playing && e.code === 'KeyT' && !e.repeat) { const s = tut.warp(); if (s.w !== me.w) enterWorld(s.w, s.M); else me.M = s.M; me.vx = me.vz = me.vy = 0; me.y = 0; sfx('portal'); }
   if (me && playing && !e.repeat && (me.spec || (me.dead && me.deadT <= 0))) {
     if (e.code === 'Space') specCycle(1, !me.spec);
     if (me.spec && e.code === 'KeyV') toggleFree();
@@ -325,7 +332,7 @@ canvas.addEventListener('mousedown', (e) => {
   if (e.button !== 0 || !playing || document.pointerLockElement !== canvas) return;
   if (me.spec) return void specCycle(1);
   if (me.dead) { if (me.deadT <= 0) askRespawn(); return; }
-  if (lobby.frozen()) return;
+  if (frozen()) return;
   firing = true;
   if (me.fireT <= 0) fire();
 });
@@ -334,6 +341,7 @@ addEventListener('mousemove', (e) => {
   if (!playing || me.dead || document.pointerLockElement !== canvas) return;
   const s = 0.0022 * settings.sens;
   me.M = mul(me.M, view.sp.rot(0, 2, e.movementX * s));
+  me.turned = (me.turned || 0) + Math.abs(e.movementX * s); // the tutorial's walk-straight check
   me.pitch = Math.max(-1.5, Math.min(1.5, me.pitch - e.movementY * s));
 });
 
@@ -375,6 +383,11 @@ function updateDeathCam(dt) {
 }
 
 const itemSound = (kind) => (kind === 'mh' ? 'mega' : ITEMS[kind]?.type || 'health');
+function onPicked(kind) {
+  const it = ITEMS[kind];
+  flash(0.5, it?.type === 'armor' ? (kind === 'ra' ? '#ff4a3a' : '#ffd23a') : kind === 'mh' ? '#4a8cff' : it?.type === 'health' ? '#5cff8a' : '#fff2c0');
+  sfx(itemSound(kind));
+}
 
 // play a sound at world point p, if it is in the listener's world
 function hear(kind, w, p, vol = 1) {
@@ -405,10 +418,10 @@ function interpolate(r, t) {
 // Input → movement.js (Q3 pmove). Runs without input while the menu is up so
 // you still fall and slide to a stop.
 function move(dt) {
-  const sp = view.sp, on = (k) => playing && !lobby.frozen() && keys.has(k);
+  const sp = view.sp, on = (k) => playing && !frozen() && keys.has(k);
   const turn = (on('ArrowRight') ? 1 : 0) - (on('ArrowLeft') ? 1 : 0);
-  if (turn) me.M = mul(me.M, sp.rot(0, 2, turn * 2.2 * dt));
-  const cmd = playing && !lobby.frozen() && {
+  if (turn) { me.M = mul(me.M, sp.rot(0, 2, turn * 2.2 * dt)); me.turned = (me.turned || 0) + 2.2 * dt; }
+  const cmd = playing && !frozen() && {
     fwd: (on('KeyW') || on('ArrowUp') ? 1 : 0) - (on('KeyS') || on('ArrowDown') ? 1 : 0),
     side: (on('KeyD') ? 1 : 0) - (on('KeyA') ? 1 : 0),
     jump: on('Space'),
@@ -422,12 +435,13 @@ function move(dt) {
     enterWorld(ev.hop.dest, ev.hop.M);
     announce(view);
     sfx('portal');
+    if (TUT.on) tut.tutHop(ev.hop.dest);
   }
 }
 
 function update(dt) {
   const w0 = me.w, p0 = pos(me.M);
-  const only = lobby.M.phase !== 'lobby' && rulesOf(lobby.M.settings).only;
+  const only = !TUT.on && lobby.M.phase !== 'lobby' && rulesOf(lobby.M.settings).only;
   if (only) me.ammo[only] = INF_AMMO;
   if (me.spec) updateSpectate(dt, playing ? keys : new Set(), false);
   else if (me.dead) {
@@ -440,7 +454,7 @@ function update(dt) {
     if (me.deadT <= -FOLLOW_T) askRespawn();
   } else {
     move(dt);
-    if (playing && firing && me.fireT <= 0 && !lobby.frozen()) fire();
+    if (playing && firing && me.fireT <= 0 && !frozen()) fire();
   }
   protT = Math.max(0, protT - dt);
   hud.shield(protT > 0 ? 0.35 + 0.65 * protT / SPAWN_PROT : 0);
@@ -468,7 +482,24 @@ function update(dt) {
   // after the state, so the server judges the pickup from where we are now
   pickT -= dt;
   const pk = pickT <= 0 && !me.dead && !me.spec ? view.pickupNear(pickups[me.w], me.M, (kind) => useful(me, kind)) : -1;
-  if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.25; }
+  if (pk >= 0 && TUT.on) {
+    const had = { ...me.has }, kind = tut.tutPickup(me, me.w, pk);
+    if (kind) { onPicked(kind); onInventory(had); }
+  } else if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.25; }
+  if (TUT.on) tutorialTick();
+}
+
+// a station ticked off: chime and a gold flash; all done: the Ready panel (menu)
+let tutDoneT = 0;
+function tutorialTick() {
+  tut.tick(me, view);
+  const j = TUT.justDone;
+  if (j && j.at > tutDoneT) {
+    tutDoneT = j.at;
+    sfx('mega');
+    flash(0.45, '#ffd23a');
+    if (TUT.finished) setTimeout(() => { if (TUT.on && document.pointerLockElement) document.exitPointerLock(); }, 1400);
+  }
 }
 
 // State goes out every frame up to 60 Hz when it changed, and at 10 Hz regardless.
@@ -602,11 +633,22 @@ function drawMinimap() {
     }
   }
   mm.stroke();
-  // props: faint footprints (decks brighter), barrels as small red dots
+  // the showcase's avenues and triangle
+  for (const D of view.L.decor || []) {
+    if (!D.pts) continue;
+    mm.strokeStyle = D.css ||= `rgba(${D.rgb.map((x) => Math.round(x * 255)).join(',')},0.7)`;
+    mm.lineWidth = 1.4;
+    mm.beginPath();
+    let prev = null;
+    for (const pt of D.pts) { const s = toS(pt); if (s && prev) { mm.moveTo(prev[0], prev[1]); mm.lineTo(s[0], s[1]); } prev = s; }
+    mm.stroke();
+  }
+  // props: faint footprints (decks brighter), barrels as small red dots, landmarks as dots in their colour
   for (const P of view.L.props) {
     if (P.dead || sp.dist(P.outline[0], here) > W.mapR) continue;
     const q = P.outline.map(toS);
     if (q.some((x) => !x)) continue;
+    if (P.dot) { mm.fillStyle = P.dot; mm.beginPath(); mm.arc(q[0][0], q[0][1], P.kind === 'lamp' ? 1.2 : 2, 0, 7); mm.fill(); continue; }
     if (P.kind === 'barrel') { mm.fillStyle = 'rgba(255,90,60,0.55)'; mm.beginPath(); mm.arc(q[0][0], q[0][1], 1.6, 0, 7); mm.fill(); continue; }
     mm.fillStyle = P.kind === 'platform' || P.kind === 'bridge' || P.kind === 'ramp' ? 'rgba(255,244,220,0.3)' : 'rgba(255,244,220,0.16)';
     mm.beginPath();
@@ -650,7 +692,7 @@ let hudDt = 0; // sim time since the last HUD draw (advanced in update)
 function drawHUD(C) {
   drawMinimap();
   hud.drawStats(me, myName);
-  hud.speedo(speedQu(view, me));
+  hud.speedo(speedQu(view, me), TUT.on);
   hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead || me.spec);
   marks.drawMarks(hudDt, me.dead || me.spec);
   const sp = view.sp, sc = view.W.scale;
@@ -665,17 +707,25 @@ function drawHUD(C) {
     tag(p, `${r.name} ${'▮'.repeat(Math.max(0, Math.ceil(r.hp / 25)))}`, r.color, `p${id}`);
   }
   portalTags(view, V, tag);
+  // floating signs: the showcase's landmarks, the tutorial's stations
+  for (const l of view.L.labels || []) sign(sp, sc, l.p, l.range, l.text, l.css ||= `rgb(${l.rgb.map((x) => Math.round(x * 255)).join(',')})`, l.key ||= `l:${l.text}`);
+  for (const l of tut.tutLabels(view.key)) sign(sp, sc, l.p, l.range, l.text, l.css, l.key);
   flushTags();
 
   const mine = me.spec ? [] : [{ id: myId, name: myName, color: myColor, score: me.score, kills: me.kills, deaths: me.deaths, w: me.w, me: true }];
-  const show = keys.has('Tab') || lobby.M.phase === 'countdown';
-  hud.drawScores(show, show ? [...mine, ...remotes.values()] : []);
-  lobby.drawMatchHud([...mine, ...[...remotes].map(([id, r]) => ({ id, name: r.name, color: r.color, score: r.score }))], me.spec ? 0 : myId);
+  const show = keys.has('Tab') || (!TUT.on && lobby.M.phase === 'countdown');
+  hud.drawScores(show, show ? [...mine, ...[...remotes.values()].filter((r) => !r.dummy)] : []);
+  if (!TUT.on) lobby.drawMatchHud([...mine, ...[...remotes].map(([id, r]) => ({ id, name: r.name, color: r.color, score: r.score }))], me.spec ? 0 : myId);
   const sl = me.spec || (me.dead && me.deadT <= 0) ? specLabel(!me.spec) : '';
   if (sl !== specHtml) { specHtml = sl; $('spectating').innerHTML = sl && `${sl}${me.spec ? '<small>click / Space next player · V free-fly · F eye / chase · Esc menu</small>' : ''}`; }
   $('clickhint').style.display = playing && document.pointerLockElement !== canvas ? 'block' : 'none';
 }
 let specHtml = '';
+// a world-space sign (point p) within range player units of the camera
+function sign(sp, sc, p, range, text, color, key) {
+  const q = sp.apply(V, p);
+  if (sp.dist(q, ORIGIN) < range * sc) tag(q, text, color, key);
+}
 
 let flashT = 0;
 function flash(a, col = '#ff2a2a') { $('flash').style.background = `radial-gradient(transparent 40%, ${col})`; $('flash').style.opacity = a; clearTimeout(flashT); flashT = setTimeout(() => ($('flash').style.opacity = 0), 120); }
@@ -723,6 +773,7 @@ function leaveGame() {
 }
 // lobby state changed: follow my role and the phase
 function onPhase(prev) {
+  if (TUT.on) return;
   const role = lobby.myRole(), ph = lobby.M.phase;
   if (me && role === 'lobby') return leaveGame();
   if (me) document.body.classList.toggle('spec', !!me.spec);
@@ -736,12 +787,72 @@ function onPhase(prev) {
 }
 function showMenu() {
   $('menu').style.display = 'flex';
+  tutMenu();
   refreshMenu(lobby.pickWorld);
+}
+
+// ---------------------------------------------------------------- tutorial
+//
+// Client-only (tutorial.js): the real worlds, no server match. Esc shows a
+// panel in the menu (resume / leave, or Ready → join a match).
+
+function startTutorial() {
+  if (me) return; // in a match
+  myName = $('name').value.trim().slice(0, 16) || myName || 'anon';
+  const M = tut.startTutorial();
+  newPlayer('E', M);
+  Object.assign(me, { has: { mg: true, sg: true, rl: true, lg: true, rg: true }, ammo: { mg: 100, sg: 25, rl: 25, lg: 100, rg: 25 }, wep: 'mg' });
+  tut.addTargets(remotes, hexRGB);
+  pickups = tut.tutAvail();
+  $('mtimer').innerHTML = ''; $('countdown').textContent = '';
+  resume();
+}
+// out of the tutorial without touching the menu (a match is pulling me in)
+function quitTutorial() {
+  tut.stopTutorial();
+  me = null; view = null;
+  remotes.clear(); bullets = []; clearFx(); pickups = {};
+  playing = false; wantPlay = false; firing = false;
+  $('tut-menu').hidden = true;
+}
+function leaveTutorial() {
+  quitTutorial();
+  if (document.pointerLockElement) document.exitPointerLock();
+  document.body.classList.remove('playing', 'spec');
+  showMenu();
+}
+function tutMenu() {
+  const el = $('tut-menu');
+  el.hidden = !TUT.on;
+  if (!TUT.on) return;
+  const done = TUT.finished, n = TUT.done.size;
+  el.innerHTML = done
+    ? '<h2>READY ✓</h2><p>You can move, shoot, rocket-jump and find your way through curved space. Time for the real thing.</p><div class="row"><button class="big" data-t="join">▶ Join a match</button><button data-t="resume">Keep practising</button></div>'
+    : `<h2>Tutorial paused</h2><p>${n} of ${tut.STEPS.length} stations done.</p><div class="row"><button class="big" data-t="resume">▶ Resume</button><button data-t="leave">Leave the tutorial</button></div>`;
+}
+$('tut-menu').addEventListener('click', (e) => {
+  const a = e.target.closest('button')?.dataset.t;
+  if (a === 'resume') resume();
+  else if (a === 'leave') leaveTutorial();
+  else if (a === 'join') { leaveTutorial(); autoJoin(); }
+});
+for (const b of document.querySelectorAll('.tut-go')) b.onclick = startTutorial;
+
+// Into the lobby, ready (or straight into a running match); the host also picks world w.
+function autoJoin(w) {
+  enterLobby();
+  const t = setInterval(() => {
+    if (!lobby.M.clients.length) return;
+    clearInterval(t);
+    if (w && lobby.isHost()) net({ t: 'settings', s: { world: w } });
+    if (lobby.M.phase === 'lobby') net({ t: 'ready', on: true });
+    else if (lobby.M.phase !== 'intermission') net({ t: 'play', w });
+  }, 100);
 }
 
 const lock = () => { try { canvas.requestPointerLock?.()?.catch?.(() => {}); } catch { /* needs a gesture */ } };
 function resume() {
-  if (!me || lobby.M.phase === 'intermission') return;
+  if (!me || (!TUT.on && lobby.M.phase === 'intermission')) return;
   wantPlay = true;
   $('menu').style.display = 'none';
   document.body.classList.add('playing');
@@ -784,31 +895,23 @@ else {
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; },
     remotes, net, camera, centerOf, flash, explode, takeHit, confirmHit,
-    knock: (from, strength) => applyKnock(view, me, from, strength),
+    knock: (from, strength) => { if (TUT.on) tut.tutKnock(); applyKnock(view, me, from, strength); },
     serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(),
   });
   initSpectate({ get me() { return me; }, get view() { return view; }, remotes, enterWorld });
   lobby.initLobby({ myId: () => myId, net, inGame: () => !!me, world: () => me?.w, resume });
   refreshMenu(lobby.pickWorld);
   // ?world=K (testing): straight into the lobby, ready, and start in K if host
-  const auto = new URLSearchParams(location.search).get('world');
-  if (auto && WORLDS[auto]) {
-    enterLobby();
-    const t = setInterval(() => {
-      if (!lobby.M.clients.length) return;
-      clearInterval(t);
-      if (lobby.isHost()) net({ t: 'settings', s: { world: auto } });
-      if (lobby.M.phase === 'lobby') net({ t: 'ready', on: true });
-      else net({ t: 'play', w: auto });
-    }, 100);
-  }
+  const q = new URLSearchParams(location.search), auto = q.get('world');
+  if (auto && WORLDS[auto]) autoJoin(auto);
+  else if (q.has('tutorial')) startTutorial(); // ?tutorial: straight into it
   requestAnimationFrame(frame);
 }
 
 // console debugging: hypo.me, hypo.view, …
 window.hypo = { lobby: lobby.M, spec, clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me), ground: !!me.ground, crouch: !!me.crouch, slide: Math.max(0, me.slideT || 0), style: me.style || 'vq3' }),
-  flinch, marks,
+  flinch, marks, tut: TUT, tutWarp: () => tut.warp(), startTutorial, leaveTutorial,
   knock: (from, strength) => applyKnock(view, me, from, strength),
   step(dt = 1 / 60, n = 1) { for (let i = 1; i < n; i++) update(dt); tick(dt); },
   // hypo.perf(true) starts recording; hypo.perf() stops and returns p50/p90/p99/max ms per section (gpu from timer queries)

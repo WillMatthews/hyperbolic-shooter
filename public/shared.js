@@ -2,6 +2,7 @@
 // All lengths are in player units; multiply by world.scale for curvature units.
 
 import { Space, ORIGIN, mul, pos, insideArena, tileAt, attachProps } from './geom.js';
+import { gardenMarks } from './garden.js';
 
 // Movement follows Quake 3 (see public/movement.js): 1 player unit ≈ 165 Quake units,
 // so run 320 qu/s, jump 270 qu/s, gravity 800 qu/s².
@@ -66,7 +67,7 @@ export const BARREL = { hp: 40, dmg: 100, splash: 1.0, knock: 3.6, respawn: 30, 
 export const MAX_DMG = { ...Object.fromEntries(Object.entries(ARSENAL).map(([k, w]) => [k, w.dmg])), barrel: BARREL.dmg };
 
 // Portal ring: each world links to the next and the previous one.
-export const RING = ['E', 'H', 'H4', 'S1', 'S'];
+export const RING = ['E', 'H7', 'H', 'H4', 'S1', 'S'];
 export const PORTAL = { w: 0.3, h: 0.62 }; // half-width, height
 
 // Deterministic per-world layout: portal frames, item sites, jump pads, spawns.
@@ -83,7 +84,11 @@ export function layout(world, tiling) {
     const P = sp.planeFix(mul(t.M, sp.rot(0, 2, Math.atan2(q[0], -q[2]))));
     return { slot, tile: idx, dest, destSlot: 1 - slot, P, Pinv: sp.inv(P) };
   });
-  const used = new Set([0, ...portals.map((p) => p.tile)]);
+  // landmarks (the showcase world): fixed, after the portals and before
+  // everything else, which keeps off the tiles they stand on
+  const marks = world.garden ? gardenMarks(sp, world, tiling, portals) : null;
+  const busy = marks ? marks.busy : new Set();
+  const used = new Set([0, ...portals.map((p) => p.tile), ...busy]);
   const pc = tiling.tiles.map((t, idx) => ({ t, idx })).filter(({ t, idx }) => !used.has(idx) && !t.tower);
   const n = Math.min(4, pc.length);
   const pickups = [];
@@ -96,12 +101,14 @@ export function layout(world, tiling) {
   // forward). A world with no free tile (S1) gets one pad off-centre on a pickup tile.
   pickups.forEach((s) => used.add(s.tile));
   const free = pc.filter(({ idx }) => !used.has(idx));
-  const mid = free.filter(({ t }) => t.depth >= 2);
-  const pool = mid.length >= 2 ? mid : free;
   const facing = (M) => {
     const q = sp.apply(sp.inv(M), ORIGIN);
     return Math.hypot(q[0], q[2]) < 1e-9 ? M : sp.planeFix(mul(M, sp.rot(0, 2, Math.atan2(q[0], -q[2]))));
   };
+  // (no launch arc through a landmark)
+  const arcClear = ({ t }) => !marks || [0, 0.35, 0.65, 1.2, 1.8, 2.5, 3.2].every((d) => !marks.near(pos(mul(facing(t.M), sp.trans(2, -d * world.scale))), 0.2));
+  const mid = free.filter(({ t }) => t.depth >= 2 && arcClear({ t }));
+  const pool = mid.length >= 2 ? mid : free;
   const pads = [];
   for (let k = 0; k < Math.min(2, pool.length); k++) pads.push(pool[Math.floor(((k + 0.3) * pool.length) / 2)]);
   const launch = [0, 3.2, -2.4];
@@ -110,14 +117,15 @@ export function layout(world, tiling) {
     const s = pickups[0];
     padSites.push({ tile: s.tile, M: facing(sp.planeFix(mul(s.M, sp.trans(0, 0.42 * world.scale)))), launch });
   }
-  placeItems(sp, world, tiling, i, pickups, padSites, new Set([...used, ...pads.map((p) => p.idx)]), new Set([...portals.map((p) => p.tile), ...pads.map((p) => p.idx)]));
+  placeItems(sp, world, tiling, i, pickups, padSites, new Set([...used, ...pads.map((p) => p.idx)]), new Set([...portals.map((p) => p.tile), ...pads.map((p) => p.idx), ...busy]));
   const padTiles = new Set(pads.map((p) => p.idx));
-  const spawns = tiling.tiles.filter((t, idx) => !t.tower && !portals.some((p) => p.tile === idx) && !padTiles.has(idx));
+  const spawns = tiling.tiles.filter((t, idx) => !t.tower && !portals.some((p) => p.tile === idx) && !padTiles.has(idx) && !busy.has(idx));
   // keep spawns off item tiles where the world is big enough to
   const itemTiles = new Set(pickups.map((s) => s.tile));
   const clear = spawns.filter((t) => !itemTiles.has(tiling.tiles.indexOf(t)));
   const L = { portals, pickups, spawns: clear.length >= 6 ? clear : spawns, pads: padSites };
-  L.props = makeProps(sp, world, tiling, L);
+  if (marks) Object.assign(L, { decor: marks.decor, labels: marks.labels, garden: marks });
+  L.props = makeProps(sp, world, tiling, L, marks?.props);
   attachProps(sp, tiling, L.props, world.scale);
   return L;
 }
@@ -174,7 +182,7 @@ export function propParts(kind, [w, h, d], variant) {
 // generation disagrees with the server's (ids are what barrels go by).
 export const propSig = (props) => `${props.length}:${props.reduce((h, P) => (Math.imul(h, 31) + P.kind.length * 7 + Math.round(P.M[12] * 1e3)) | 0, 0)}`;
 
-function makeProps(sp, world, tiling, L) {
+function makeProps(sp, world, tiling, L, fixed = []) {
   const sc = world.scale, T = tiling, R = rng(hash(`props:${world.key}`)), rand = (a, b) => a + R() * (b - a);
   const tiny = T.tiles.length < 10, small = T.tiles.length < 20;
   const hp = T.h / sc; // tile inradius, player units
@@ -188,7 +196,7 @@ function makeProps(sp, world, tiling, L) {
   const add = (c) => T.tiles.forEach((t, i) => { if (sp.dist(pos(t.M), c.p) < T.r + c.r * sc + slack) near[i].push(c); });
   const keep = (p, r, low) => add({ p, r, low });
   T.tiles.forEach((t) => keep(pos(t.M), t.tower ? 0.3 : 0.24, t.tower ? 0 : 1)); // spawn points, centre items, towers
-  for (const c of T.corners) keep(pos(c), 0.09);                     // pillars
+  if (T.pillars) for (const c of T.corners) keep(pos(c), 0.09);      // pillars
   for (const s of L.pickups) keep(pos(s.M), 0.22, 2);
   const pz = tiny ? 0.6 : 0.9;
   for (const p of L.portals) for (let z = -pz; z <= pz + 0.01; z += 0.3) keep(at(p.P, 0, z), tiny ? 0.38 : 0.42);
@@ -213,7 +221,14 @@ function makeProps(sp, world, tiling, L) {
     return true;
   };
 
-  const props = [];
+  // fixed props (landmarks) come first and keep everything else off them;
+  // the avenues and the triangle's sides stay walkable lines
+  const props = fixed.map((P, id) => ({ ...P, id, group: -1 }));
+  for (const P of props) {
+    if (P.kind === 'beam') for (let x = -P.dims[0] / 2; x <= P.dims[0] / 2; x += 0.15) add({ p: at(P.M, x, 0), r: 0.2, prop: true, g: -1 });
+    else add({ p: pos(P.M), r: Math.max(P.dims[0], P.dims[2]) / 2 + 0.06, prop: true, g: -1 });
+  }
+  for (const d of L.decor || []) if (d.kind === 'stripe') for (let x = 0; x <= d.len / sc; x += 0.15) add({ p: at(d.M, x, 0), r: 0.16, prop: true, g: -1 });
   let group = 0;
   // place a set of props together (one group) if all their footprints are clear
   const place = (items, join = false) => {
