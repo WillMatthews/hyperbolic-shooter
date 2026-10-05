@@ -152,6 +152,7 @@ const SOUNDS = {
     noise(o, t, 0.7, 0.7, 'bandpass', 250, 2600, 4, 0.15);
     tone(o, t, 0.7, 0.15, 'sine', 220, 1400, 0.1);
   },
+  pad(o, t) { tone(o, t, 0.35, 0.35, 'triangle', 180, 900, 0.05); noise(o, t, 0.3, 0.3, 'bandpass', 600, 3000, 2, 0.05); },
   step(o, t) { noise(o, t, 0.06, 0.35, 'bandpass', 260 + Math.random() * 160, 140, 1.5, 0.004); },
   land(o, t) { tone(o, t, 0.18, 0.6, 'sine', 120, 42); noise(o, t, 0.14, 0.5, 'lowpass', 600, 120); },
 };

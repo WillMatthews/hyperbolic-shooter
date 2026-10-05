@@ -162,15 +162,16 @@ export function puff(w, p, r, col = [0.62, 0.6, 0.58], life = 0.7, al = 0.45) {
   add(w, life, (e, f) => blob(e.smoke, sp, sp.apply(mul(F, sp.trans(1, rise * f)), [0, 0, 0, 1]), r * sc * (0.5 + 1.2 * Math.sqrt(f)), col, al * (1 - f) * Math.min(1, f * 12), spin));
 }
 
-// MG tracer: a short bright streak racing down the ray
+// MG tracer: a bright streak racing down the ray. Seen from the gun it is
+// nearly end-on, so it is long and only its tail near the muzzle reads on screen.
 export function tracer(w, B, len, col) {
-  const sp = getWorld(w).sp, sc = getWorld(w).W.scale, v = 45 * sc, L = 0.9 * sc;
+  const sp = getWorld(w).sp, sc = getWorld(w).W.scale, v = 35 * sc, L = 2.2 * sc;
   add(w, (len + L) / v, (e, f) => {
     const head = Math.min(len, f * (len + L)), tail = Math.max(0, head - L);
     if (head - tail < 1e-4) return;
-    const pts = path(sp, B, tail, head, 3);
-    ribbon(e.glow, sp, pts, 0.005 * sc, col, (i) => 0.5 + 0.17 * i);
-    ribbon(e.smoke, sp, pts, 0.0035 * sc, col, (i) => 0.4 + 0.2 * i);
+    const pts = path(sp, B, tail, head, 6);
+    ribbon(e.glow, sp, pts, 0.005 * sc, col, (i) => 0.3 + 0.1 * i);
+    ribbon(e.smoke, sp, pts, 0.0035 * sc, col, (i) => 0.2 + 0.1 * i);
   });
 }
 

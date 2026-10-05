@@ -1,9 +1,9 @@
 // Static file server + one WebSocket match spanning every world.
-// Clients own their movement. Hitscan is shooter-side ('fire': the shooter
-// names who it hit, the server validates and applies); rocket splash and bot
-// bullets are victim-side ('hit'), rocket splash on bots shooter-side ('npc').
-// The server keeps score, runs the bots (bots.js) and
-// health pickups (pickups.js) and relays a snapshot of everything at 20 Hz.
+// Clients own their movement; victims report hits on themselves, shooters
+// report hits on bots; hitscan shooters claim hits ('fire') which the server
+// checks against each victim rewound to the shooter's render time. The server
+// keeps score, runs the bots (bots.js) and health pickups (pickups.js) and
+// relays a timestamped snapshot of everything at 30 Hz.
 
 import http from 'node:http';
 import os from 'node:os';
@@ -11,8 +11,9 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { WORLDS, Space, buildTiling } from './public/geom.js';
+import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
 import { layout, MAX_DMG, PLAYER, ARSENAL } from './public/shared.js';
+import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
 import { createBots } from './bots.js';
 import { createPickups } from './pickups.js';
 
@@ -20,8 +21,13 @@ const PORT = +process.env.PORT || 8080;
 const ROOT = fileURLToPath(new URL('./public/', import.meta.url));
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css' };
 const COLORS = ['#ffcc33', '#4dd2ff', '#ff5c8a', '#7dff6b', '#c38bff', '#ff8c3a', '#ffffff', '#3affd2'];
-const TICK = 0.05;
-const SPAWN_PROT = 1000, DEATH_GRACE = 500; // ms
+const TICK = 1 / SNAP_HZ;
+const MAX_REWIND = 250;   // ms of lag compensation
+const HIT_TOL = 0.35;     // player units between a claimed victim and the ray
+const SPAWN_PROT = 1000;  // ms; matches the client's spawn protection
+const DEATH_GRACE = 500;  // ms a fragged client's stale 'alive' states are ignored
+const MAX_MSG = 16 * 1024;
+const RATE = 150, BURST = 300; // messages per second per client, sustained / burst
 
 // ---------------------------------------------------------------- state
 
@@ -36,6 +42,17 @@ const gone = new Set();    // bullet ids already claimed by a hit
 let nextId = 1;
 
 const inWorld = (key) => [...players.values()].filter((p) => p.w === key);
+const geo = (w) => worlds[w] && { sp: worlds[w].sp, sc: worlds[w].world.scale };
+const netStats = { fires: 0, rateDrop: 0, hitsOk: 0, hitsBad: {}, flood: 0, errors: 0 };
+const bad = (why) => (netStats.hitsBad[why] = (netStats.hitsBad[why] || 0) + 1);
+
+// Each tick every player's state is appended to its history; snapshots carry
+// the same ts, so rewinding with sample() reproduces what clients rendered.
+function record(p, ts) {
+  p.hist ||= [];
+  p.hist.push({ ts, m: p.m && Float64Array.from(p.m), y: p.y, pitch: p.pitch, w: p.w, dead: !!p.dead });
+  trim(p.hist, ts, 1000);
+}
 
 // ---------------------------------------------------------------- messaging
 
@@ -46,7 +63,9 @@ const broadcast = (msg, except) => {
 };
 const feed = (text) => broadcast({ t: 'feed', text });
 const validM = (m) => Array.isArray(m) && m.length === 16 && m.every(Number.isFinite);
-const clampDmg = (wep, dmg) => Math.max(0, Math.min(MAX_DMG[wep] ?? 0, +dmg || 0));
+const clampDmg = (wep, dmg) => Math.max(0, Math.min(Object.hasOwn(MAX_DMG, wep) ? MAX_DMG[wep] : 0, +dmg || 0));
+const str = (x, n) => (typeof x === 'string' || typeof x === 'number' ? String(x).slice(0, n) : '');
+const isWorld = (w) => typeof w === 'string' && Object.hasOwn(worlds, w);
 
 // first report of a bullet wins; tell everyone to delete it
 function claimBullet(bid) {
@@ -70,9 +89,9 @@ function damage(victim, dmg, attacker, wep) {
   if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', id: victim.id, kill: victim.hp <= 0, dmg: Math.round(dmg) });
   if (victim.hp > 0) return;
   victim.deaths++;
-  victim.diedAt = Date.now();
-  if (!victim.bot) victim.dead = true; // until its client says so; stops double frags
   victim.hp = PLAYER.maxHp;
+  victim.diedAt = Date.now();
+  if (!victim.bot) victim.dead = true; // until its client says so
   if (victim.bot) bots.died(victim);
   if (attacker === victim) {
     victim.score -= 1;
@@ -86,7 +105,7 @@ function damage(victim, dmg, attacker, wep) {
 }
 
 function onHit(victim, msg) {
-  if (ARSENAL[msg.wep]?.hitscan || Date.now() < (victim.prot || 0)) return; // hitscan is shooter-side now
+  if (ARSENAL[msg.wep]?.hitscan || (victim.protUntil || 0) > Date.now()) return; // hitscan goes through onFire
   if (!claimBullet(msg.bid)) return;
   damage(victim, clampDmg(msg.wep, msg.dmg), players.get(msg.by) || null, msg.wep);
 }
@@ -98,53 +117,75 @@ function onNpcHit(shooter, msg) {
   if (b?.bot && b.w === msg.w) damage(b, clampDmg(msg.wep, msg.dmg), shooter, msg.wep);
 }
 
-// Hitscan, favouring the shooter: {w, wep, frames, lens, hits:[{id, dmg}]}.
-// frames/lens are the traced rays (eye frames, curvature-unit lengths), relayed
-// for visuals; hits are what the shooter's client saw. Each hit is clamped to
-// the weapon's damage, and there are at most `pellets` of them (the railgun
-// pierces: each victim once).
+// Tell a victim where server-resolved damage came from, then apply it.
+function hurt(victim, dmg, attacker, wep, from) {
+  send(victim.ws, { t: 'hurt', by: attacker?.id ?? null, wep, dmg, w: victim.w, p: from && Array.from(from, r6) });
+  damage(victim, dmg, attacker, wep);
+}
+
+// Hitscan from a human: {w, wep, frames, lens, hits:[{id, dmg}], rt}. Each
+// claimed hit is checked against the victim rewound to rt (the shooter's
+// render time, server ms) and must lie within HIT_TOL of one of the rays.
 function onFire(shooter, msg) {
-  const wep = ARSENAL[msg.wep], W = worlds[msg.w];
-  if (!wep?.hitscan || !W || msg.w !== shooter.w || shooter.dead) return;
-  const { frames, lens, hits = [] } = msg;
+  const wep = Object.hasOwn(ARSENAL, msg.wep) && ARSENAL[msg.wep], W = isWorld(msg.w) && worlds[msg.w];
+  if (!wep?.hitscan || !W || msg.w !== shooter.w || shooter.dead || !shooter.m) return;
+  const frames = msg.frames, sc = W.world.scale, maxLen = wep.range * sc;
   if (!Array.isArray(frames) || !frames.length || frames.length > wep.pellets || !frames.every(validM)) return;
-  if (!Array.isArray(lens) || lens.length !== frames.length || !Array.isArray(hits)) return;
-  if (hits.length > (wep.pierce ? players.size : wep.pellets)) return;
-  const max = wep.range * W.world.scale;
-  const L = lens.map((l) => Math.max(0, Math.min(+l || 0, max)));
-  broadcast({ t: 'fire', id: shooter.id, w: msg.w, wep: msg.wep, frames, lens: L }, shooter.id);
-  const total = new Map(); // victim → summed damage (one hc / hurt per victim per shot)
-  const now = Date.now();
+  const lens = frames.map((_, i) => Math.max(0, Math.min(+msg.lens?.[i] || 0, W.world.K > 0 ? Math.min(maxLen, 2 * Math.PI) : maxLen)));
+  // fire rate: a token bucket per weapon, a quarter second of slack for network bunching
+  const now = Date.now(), cd = wep.cooldown * 1000, b = (shooter.guns ||= {})[msg.wep] ||= { tok: 1, t: now };
+  b.tok = Math.min(1 + 250 / cd, b.tok + (now - b.t) / cd);
+  b.t = now;
+  if (b.tok < 1) { netStats.rateDrop++; return; }
+  b.tok -= 1;
+  netStats.fires++;
+  broadcast({ t: 'fire', id: shooter.id, w: msg.w, wep: msg.wep, frames: frames.map(lean), lens: lens.map(r6) }, shooter.id);
+
+  const hits = Array.isArray(msg.hits) ? msg.hits : [];
+  if (!hits.length) return;
+  if (hits.length > (msg.wep === 'rg' ? 16 : wep.pellets)) return void bad('count');
+  let rt = +msg.rt;
+  if (!Number.isFinite(rt)) return void bad('rt');
+  if (now - rt > MAX_REWIND) return void bad('rewind');
+  rt = Math.min(rt, now);
+  const sp = W.sp, B = frames.map((f) => sp.renorm(Float64Array.from(f)));
+  const total = new Map(); // victim → summed damage: one 'hurt' and one 'hc' per victim per volley
   for (const h of hits) {
-    const v = players.get(h?.id);
-    if (!v || v === shooter || v.w !== shooter.w || v.dead || now < (v.prot || 0)) continue;
-    if (wep.pierce && total.has(v)) continue;
-    total.set(v, (total.get(v) || 0) + clampDmg(msg.wep, h.dmg));
+    const v = players.get(h?.id), dmg = +h?.dmg;
+    if (!v || v === shooter || v.dead || v.w !== msg.w || (v.protUntil || 0) > now) { bad('victim'); continue; }
+    if (!(dmg > 0) || dmg > wep.dmg + 1e-6) { bad('dmg'); continue; }
+    const s = sample(v.hist || [], rt, geo);
+    if (!s?.M || s.dead || s.w !== msg.w) { bad('history'); continue; }
+    const c = sp.lift(pos(s.M), (s.y || 0) + PLAYER.body * sc);
+    if (!B.some((F, i) => rayHit(sp, F, lens[i] + HIT_TOL * sc, c, HIT_TOL * sc) >= 0)) { bad('miss'); continue; }
+    if (msg.wep === 'rg' && total.has(v)) continue; // the rail pierces: each victim once
+    netStats.hitsOk++;
+    total.set(v, (total.get(v) || 0) + dmg);
   }
-  for (const [v, dmg] of total) {
-    if (dmg <= 0) continue;
-    send(v.ws, { t: 'hurt', by: shooter.id, wep: msg.wep, dmg: Math.round(dmg) });
-    damage(v, dmg, shooter, msg.wep);
-  }
+  for (const [v, dmg] of total) hurt(v, dmg, shooter, msg.wep, pos(B[0]));
 }
 
 // ---------------------------------------------------------------- bots + pickups
 
 const pickups = createPickups(worlds);
-const bots = createBots({ worlds, players, broadcast, feed, damage, claimBullet, pickups, newId: () => nextId++, colors: COLORS });
+const bots = createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, newId: () => nextId++, colors: COLORS });
 
 // ---------------------------------------------------------------- loop
 
 function tick(dt) {
   bots.tick(dt);
   if (!players.size) return;
+  const ts = Date.now();
+  for (const p of players.values()) record(p, ts);
   broadcast({
     t: 'snap',
-    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m, pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
+    ts,
+    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m && lean(p.m), pitch: r6(p.pitch), y: r6(p.y), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
     k: pickups.snapshot(),
   });
 }
 setInterval(() => tick(TICK), TICK * 1000);
+if (process.env.HYPO_NET_STATS) setInterval(() => console.log('net', JSON.stringify(netStats)), 5000).unref();
 
 // Drop connections that vanished without a close (sleeping laptops, killed tabs).
 setInterval(() => {
@@ -179,17 +220,28 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_MSG });
 wss.on('connection', (ws) => {
   ws.alive = true;
   ws.on('pong', () => (ws.alive = true));
-  let me = null;
+  let me = null, tok = BURST, tokT = Date.now();
+  ws.on('error', () => {});
   ws.on('message', (raw) => {
+    // token bucket: drop floods instead of processing them
+    const now = Date.now();
+    tok = Math.min(BURST, tok + ((now - tokT) * RATE) / 1000);
+    tokT = now;
+    if (tok < 1) { netStats.flood++; return; }
+    tok--;
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    try { handle(msg); } catch (e) { if (netStats.errors++ < 20) console.error('bad message', str(msg.t, 12), e.message); }
+  });
+  const handle = (msg) => {
     if (msg.t === 'join' && !me) {
       const id = nextId++;
-      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: worlds[msg.w] ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false };
+      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: isWorld(msg.w) ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT };
       players.set(id, me);
       send(ws, { t: 'welcome', id, color: me.color });
       feed(`${me.name} entered ${WORLDS[me.w].name.toLowerCase()} space`);
@@ -198,36 +250,40 @@ wss.on('connection', (ws) => {
     if (!me) return;
     switch (msg.t) {
       case 's':
+        if (msg.w !== undefined && msg.w !== me.w) break; // sent before a portal hop we already know about
         if (validM(msg.m)) me.m = msg.m;
-        me.pitch = +msg.pitch || 0;
-        me.y = +msg.y || 0;
+        me.pitch = Math.max(-2, Math.min(2, +msg.pitch || 0));
+        me.y = Math.max(-10, Math.min(10, +msg.y || 0));
         if (typeof msg.wep === 'string') me.wep = msg.wep.slice(0, 12);
         {
-          // a client that hasn't heard it died yet still reports alive; respawning starts spawn protection
+          // a client that hasn't heard it died yet still reports alive: don't let it be fragged twice
           const dead = !!msg.dead || Date.now() - (me.diedAt || 0) < DEATH_GRACE;
-          if (me.dead && !dead) me.prot = Date.now() + SPAWN_PROT;
+          if (me.dead && !dead) me.protUntil = Date.now() + SPAWN_PROT;
           me.dead = dead;
         }
         break;
-      case 'world':
-        if (worlds[msg.w] && msg.w !== me.w) { me.w = msg.w; me.m = null; }
-        break;
-      case 'shot':
-        if (worlds[msg.w] && Array.isArray(msg.frames) && msg.frames.length <= 16 && msg.frames.every(validM))
-          broadcast({ t: 'shot', id: me.id, w: msg.w, wep: String(msg.wep), frames: msg.frames, bid: String(msg.bid) }, me.id);
-        break;
-      case 'boom':
-        if (worlds[msg.w] && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite))
-          broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: String(msg.bid), wep: 'rl' }, me.id);
+      case 'ping':
+        send(ws, { t: 'pong', c: +msg.c || 0, ts: Date.now() });
         break;
       case 'fire': onFire(me, msg); break;
+      case 'world':
+        if (isWorld(msg.w) && msg.w !== me.w) { me.w = msg.w; me.m = null; }
+        break;
+      case 'shot':
+        if (isWorld(msg.w) && Array.isArray(msg.frames) && msg.frames.length <= 16 && msg.frames.every(validM))
+          broadcast({ t: 'shot', id: me.id, w: msg.w, wep: str(msg.wep, 12), frames: msg.frames.map(lean), bid: str(msg.bid, 40) }, me.id);
+        break;
+      case 'boom':
+        if (isWorld(msg.w) && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite))
+          broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: str(msg.bid, 40), wep: 'rl' }, me.id);
+        break;
       case 'hit': onHit(me, msg); break;
       case 'npc': onNpcHit(me, msg); break;
       case 'pickup':
         if (msg.w === me.w && pickups.take(me, +msg.id, 0.25)) send(ws, { t: 'picked', w: me.w, id: +msg.id, hp: me.hp });
         break;
     }
-  });
+  };
   ws.on('close', () => {
     if (!me) return;
     players.delete(me.id);
