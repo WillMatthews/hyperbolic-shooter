@@ -34,7 +34,7 @@ export const SKILLS = ['I Can Win', 'Bring It On', 'Hurt Me Plenty', 'Hardcore',
 
 export const DEFAULT_SETTINGS = {
   mode: 'ffa', fragLimit: 20, timeLimit: 10, world: 'random', bots: true, botCount: 2, botSkill: 2, items: true,
-  teamFragLimit: 50, capLimit: 3, friendlyFire: false, redBase: 'H', blueBase: 'S',
+  teamFragLimit: 50, capLimit: 3, friendlyFire: false, redBase: 'H', blueBase: 'S1',
 };
 
 const num = (x, lo, hi, d) => (Number.isFinite(+x) && x !== '' && x !== null ? Math.max(lo, Math.min(hi, +x)) : d);
