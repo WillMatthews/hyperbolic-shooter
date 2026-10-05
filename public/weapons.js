@@ -4,7 +4,8 @@
 // reads it via G. Visual effects live in fx.js.
 //
 // Trust model: hitscan is shooter-side. The shooter traces each pellet's
-// geodesic against the scenery and every player it can see, and sends one
+// geodesic (on through any portal it crosses) against the scenery and every
+// player it can see, and sends one
 // 'fire' naming who it hit; the server validates, applies the damage and
 // relays the rays to everyone else for visuals. Rockets are detonated by their
 // shooter ('boom'); each client then works out its own splash and knockback.
@@ -15,6 +16,7 @@ import { gl, Builder, beginPass, draw } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, loop } from './audio.js';
 import * as fx from './fx.js';
+import { raySegments } from './portalgeo.js';
 
 const WHITE = [1, 1, 1];
 const IDENT = ident();
@@ -108,13 +110,10 @@ export function onInventory(had) {
 const rgbOf = (id) => (id === G.myId ? hexRGB(G.myColor) : G.remotes.get(id)?.rgb || WHITE);
 const rayPoint = fx.rayPoint;
 
-// Longest hitscan ray in curvature units: the weapon's range, but no further
-// than the fog in K<=0, and in spherical space just short of a full lap so it
-// can't come round and hit its owner.
-function maxRange(W, wep) {
-  const r = wep.range * W.scale;
-  return W.K > 0 ? Math.min(r, TAU - 0.35 * W.scale) : Math.min(r, W.depthMax);
-}
+// Longest hitscan segment in a world, curvature units (the weapon's range
+// caps the whole ray): no further than the fog in K<=0, and in spherical space
+// just short of a full lap so it can't come round and hit its owner.
+const rayCap = (v) => (v.W.K > 0 ? TAU - 0.35 * v.W.scale : v.W.depthMax);
 
 // Distance along ray B to the first scenery (floor in K<=0, walls, towers,
 // pillars), sampled then bisected. In K<=0 a ray that has climbed above the
@@ -152,21 +151,26 @@ function enter(sp, Binv, c, r) {
   return Math.max(0, along - Math.sqrt(r * r - perp * perp));
 }
 
-// Trace one ray: its length (to scenery or the first victim) and the players
-// it hits, nearest first (all of them if the weapon pierces).
-function trace(v, B, wep) {
-  const sp = v.sp, sc = v.W.scale, Binv = sp.inv(B);
-  let len = sceneryLength(v, B, maxRange(v.W, wep));
+// Trace one pellet, through portals: its segments [{w, v, B, len}] (cut at
+// the first victim unless the weapon pierces) and the players it hits,
+// nearest first, each with its segment's world and the hit point.
+function trace(v0, B0, wep) {
+  const segs = raySegments(v0, B0, wep.range, sceneryLength, rayCap);
   const hits = [];
-  for (const [id, r] of G.remotes) {
-    if (!r.M || r.w !== v.key || r.dead) continue;
-    const a = enter(sp, Binv, G.centerOf(v, r.M, r.y), v.dim.hitR), b = enter(sp, Binv, sp.lift(pos(r.M), (r.y + HEAD.y) * sc), HEAD.r * sc);
-    const t = a < 0 ? b : b < 0 ? a : Math.min(a, b);
-    if (t >= 0 && t < len) hits.push({ id, t, head: b >= 0 && b <= t }); // head: the head sphere is what the ray met first
+  for (let i = 0; i < segs.length; i++) {
+    const g = segs[i], v = g.v, sp = v.sp, sc = v.W.scale, Binv = sp.inv(g.B), found = [];
+    for (const [id, r] of G.remotes) {
+      if (!r.M || r.w !== g.w || r.dead) continue;
+      const a = enter(sp, Binv, G.centerOf(v, r.M, r.y), v.dim.hitR), b = enter(sp, Binv, sp.lift(pos(r.M), (r.y + HEAD.y) * sc), HEAD.r * sc);
+      const t = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+      // head: the head sphere is what the ray met first
+      if (t >= 0 && t < g.len) found.push({ id, t, w: g.w, p: rayPoint(sp, g.B, t), head: b >= 0 && b <= t });
+    }
+    found.sort((x, y) => x.t - y.t);
+    if (!wep.pierce && found.length) { hits.push(found[0]); g.len = found[0].t; segs.length = i + 1; break; }
+    hits.push(...found);
   }
-  hits.sort((x, y) => x.t - y.t);
-  if (!wep.pierce && hits.length) { hits.length = 1; len = hits[0].t; }
-  return { len, hits };
+  return { segs, hits };
 }
 
 // The visible ray starts at the gun, not the eye: offset by MUZ and bent so it
@@ -222,55 +226,69 @@ export function fireWeapon() {
   kick = Math.min(1, (key === 'mg' || key === 'lg' ? kick : 0) + LOOK[key].kick);
   flashT = LOOK[key].ft;
   if (!wep.hitscan) return fireRocket(v);
-  const frames = pellets(camFrame(), wep, sp), lens = [], hits = [], dmgBy = new Map();
+  const frames = pellets(camFrame(), wep, sp), lens = [], hops = [], hits = [], dmgBy = new Map();
   for (const F of frames) {
     const tr = trace(v, F, wep);
-    lens.push(tr.len);
+    lens.push(tr.segs[0].len);
+    hops.push(tr.segs.slice(1).map((g) => ({ w: g.w, f: Array.from(g.B), len: g.len })));
     for (const h of tr.hits) {
       hits.push(h.head ? { id: h.id, dmg: wep.dmg, head: true } : { id: h.id, dmg: wep.dmg });
-      const p = rayPoint(sp, F, h.t), o = dmgBy.get(h.id);
-      dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || p });
+      const o = dmgBy.get(h.id);
+      dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || h.p, w: o?.w || h.w });
     }
   }
-  G.net({ t: 'fire', w: me.w, wep: key, frames: frames.map((F) => Array.from(F)), lens, hits });
-  shotFx({ id: G.myId, w: me.w, wep: key, frames, lens, mine: true, hitAt: [...dmgBy.values()].map((h) => h.p) });
-  for (const [id, h] of dmgBy) G.confirmHit(id, h.dmg, h.p);
+  const hopped = hops.some((h) => h.length) ? hops : undefined;
+  G.net({ t: 'fire', w: me.w, wep: key, frames: frames.map((F) => Array.from(F)), lens, hits, hops: hopped });
+  shotFx({ id: G.myId, w: me.w, wep: key, frames, lens, hops: hopped, mine: true, hitAt: [...dmgBy.values()] });
+  for (const [id, h] of dmgBy) G.confirmHit(id, h.dmg, h.w === me.w ? h.p : null);
   if (key === 'lg') { lgT = 0.09; lgLen = lens[0]; }
   else sfx(key);
 }
 
-// Visuals (and sound, for others' shots) for one hitscan volley.
-function shotFx({ id, w, wep, frames, lens, mine, hitAt = [] }) {
-  const v = getWorld(w), sp = v.sp, sc = v.W.scale, rgb = rgbOf(id), look = LOOK[wep], max = maxRange(v.W, ARSENAL[wep]);
-  const bodies = mine ? [] : [...G.remotes.values(), G.me].filter((r) => r.M && r.w === w && !r.dead).map((r) => G.centerOf(v, r.M, r.y));
-  const flesh = (p) => hitAt.some((q) => sp.dist(p, q) < 0.05 * sc) || bodies.some((c) => sp.dist(p, c) < v.dim.hitR * 1.6);
+// Visuals (and sound, for others' shots) for one hitscan volley. A pellet
+// that went through portals is drawn segment by segment, each in its own
+// world (so it shows through the opening, and on the far side).
+function shotFx({ id, w, wep, frames, lens, hops, mine, hitAt = [] }) {
+  const rgb = rgbOf(id), look = LOOK[wep], W0 = ARSENAL[wep];
   frames.forEach((F, i) => {
-    const { B, len } = visualRay(sp, F, lens[i], sc), end = rayPoint(sp, B, len);
-    const struck = lens[i] < max - 1e-3, body = struck && flesh(end);
-    if (wep === 'mg') {
-      fx.tracer(w, B, len, [1, 0.85, 0.5]);
-      if (body) { fx.flash(w, end, 0.05, [1, 0.25, 0.2], 0.12); fx.sparks(w, end, 3, [1, 0.3, 0.25], 1.4); }
-      else if (struck) { fx.flash(w, end, 0.04, [1, 0.75, 0.4], 0.5); fx.sparks(w, end, 4, [1, 0.8, 0.45]); fx.puff(w, end, 0.03, undefined, 0.4, 0.3); }
-    } else if (wep === 'sg') {
-      fx.streak(w, B, len, [1, 0.8, 0.5]);
-      if (body) fx.flash(w, end, 0.05, [1, 0.25, 0.2], 0.15);
-      else if (struck) { fx.puff(w, end, 0.05, undefined, 0.6, 0.5); fx.sparks(w, end, 2, [1, 0.75, 0.4], 1.6); fx.flash(w, end, 0.03, [1, 0.7, 0.35], 0.35); }
-    } else if (wep === 'rg') {
-      fx.rail(w, B, len, rgb);
-      if (struck) { fx.flash(w, end, 0.12, rgb, 0.3); fx.sparks(w, end, 10, [0.8, 1, 1], 2.4, 0.35); }
-    } else if (wep === 'lg') {
-      fx.lightning(id, w, B, len, LG_RGB, mine ? 0.09 : 0.07);
-    }
-    if (!mine && i === 0) fx.flash(w, pos(B), 0.06 * look.fs, look.fx, 0.06);
+    const chain = [{ w, B: F, len: lens[i] }, ...(Array.isArray(hops?.[i]) ? hops[i] : []).map((h) => ({ w: h.w, B: Float64Array.from(h.f), len: +h.len || 0 }))];
+    let used = 0; // player units travelled, to tell "stopped by something" from "ran out of range"
+    chain.forEach((g, k) => {
+      const v = getWorld(g.w);
+      if (!v || !(g.B?.length === 16)) return;
+      const sp = v.sp, sc = v.W.scale, last = k === chain.length - 1;
+      used += g.len / sc;
+      const { B, len } = k ? { B: g.B, len: g.len } : visualRay(sp, g.B, g.len, sc), end = rayPoint(sp, B, len);
+      const bodies = mine ? [] : [...G.remotes.values(), G.me].filter((r) => r.M && r.w === g.w && !r.dead).map((r) => G.centerOf(v, r.M, r.y));
+      const flesh = (p) => hitAt.some((q) => q.w === g.w && sp.dist(p, q.p) < 0.05 * sc) || bodies.some((c) => sp.dist(p, c) < v.dim.hitR * 1.6);
+      const struck = last && used < W0.range - 1e-3 && g.len < rayCap(v) - 1e-3, body = struck && flesh(end);
+      if (wep === 'mg') {
+        fx.tracer(g.w, B, len, [1, 0.85, 0.5]);
+        if (body) { fx.flash(g.w, end, 0.05, [1, 0.25, 0.2], 0.12); fx.sparks(g.w, end, 3, [1, 0.3, 0.25], 1.4); }
+        else if (struck) { fx.flash(g.w, end, 0.04, [1, 0.75, 0.4], 0.5); fx.sparks(g.w, end, 4, [1, 0.8, 0.45]); fx.puff(g.w, end, 0.03, undefined, 0.4, 0.3); }
+      } else if (wep === 'sg') {
+        fx.streak(g.w, B, len, [1, 0.8, 0.5]);
+        if (body) fx.flash(g.w, end, 0.05, [1, 0.25, 0.2], 0.15);
+        else if (struck) { fx.puff(g.w, end, 0.05, undefined, 0.6, 0.5); fx.sparks(g.w, end, 2, [1, 0.75, 0.4], 1.6); fx.flash(g.w, end, 0.03, [1, 0.7, 0.35], 0.35); }
+      } else if (wep === 'rg') {
+        fx.rail(g.w, B, len, rgb);
+        if (struck) { fx.flash(g.w, end, 0.12, rgb, 0.3); fx.sparks(g.w, end, 10, [0.8, 1, 1], 2.4, 0.35); }
+        if (!last) fx.flash(g.w, end, 0.09, rgb, 0.25); // the opening flares where the rail passes
+      } else if (wep === 'lg') {
+        fx.lightning(k ? `${id}:${k}` : id, g.w, B, len, LG_RGB, mine ? 0.09 : 0.07);
+      }
+      if (!mine && i === 0 && k === 0) fx.flash(g.w, pos(B), 0.06 * look.fs, look.fx, 0.06);
+    });
   });
-  if (!mine && w === G.me.w) sfxAt(wep === 'lg' ? 'lgzap' : wep, sp, sp.inv(G.camera()), pos(frames[0]), sc);
+  const v = getWorld(w);
+  if (!mine && w === G.me.w) sfxAt(wep === 'lg' ? 'lgzap' : wep, v.sp, v.sp.inv(G.camera()), pos(frames[0]), v.W.scale);
 }
 
-// Others' hitscan shots (players, and any bot that sends the same format): visuals only.
+// Others' hitscan shots (players, and bots): visuals only.
 function onFire(msg) {
   if (!ARSENAL[msg.wep]?.hitscan || !getWorld(msg.w) || !Array.isArray(msg.frames) || !msg.frames.length) return;
   const frames = msg.frames.map((f) => Float64Array.from(f)), lens = frames.map((_, i) => +msg.lens?.[i] || 0);
-  shotFx({ id: msg.id, w: msg.w, wep: msg.wep, frames, lens, mine: false });
+  shotFx({ id: msg.id, w: msg.w, wep: msg.wep, frames, lens, hops: Array.isArray(msg.hops) ? msg.hops : undefined, mine: false });
 }
 
 // ---------------------------------------------------------------- rockets

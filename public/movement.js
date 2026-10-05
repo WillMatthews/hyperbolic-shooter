@@ -11,7 +11,7 @@
 
 import { ORIGIN, mul, pos, walkable } from './geom.js';
 import { QU, PAD } from './shared.js';
-import { hop, blocked } from './portals.js';
+import { hop, blocked } from './portalgeo.js';
 
 // Q3 cvars, in Quake units (× QU → player units, × world.scale → curvature units)
 export const PM = { friction: 6, stopspeed: 100, accel: 10, airaccel: 1 };

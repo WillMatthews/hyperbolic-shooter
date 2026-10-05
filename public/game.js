@@ -1,7 +1,7 @@
 import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
 import { ARSENAL, ITEMS, newKit, useful } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
-import { clearFx } from './fx.js';
+import { clearFx, gibs } from './fx.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
 import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil, onInventory, itemGun } from './weapons.js';
@@ -27,7 +27,6 @@ let me = null;
 let myId = 0, myColor = '#ffcc33', myName = 'anon';
 const remotes = new Map();                  // id → remote player (human or bot)
 let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
-let sparks = [];                            // {w, B, age, life, v, rgb}
 let pickups = {};                           // world key → [available, …] per layout item site
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
@@ -52,7 +51,7 @@ function enterWorld(key, M) {
 
 function newPlayer(key) {
   me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'mg', dead: false, deadT: 0, ...newKit() };
-  bullets = []; sparks = []; clearFx();
+  bullets = []; clearFx();
   enterWorld(key);
 }
 
@@ -67,7 +66,7 @@ function respawn() {
 
 // Killed: freeze, explode, and hand the camera to the death cam for DEATH_T.
 function die(msg) {
-  explode(me.w, me.M, hexRGB(myColor));
+  explode(me.w, me.M, hexRGB(myColor), me.y);
   flash(1);
   sfx('die');
   me.dead = true; me.deadT = DEATH_T; firing = false;
@@ -284,12 +283,10 @@ function hear(kind, w, p, vol = 1) {
 }
 const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
 
-function explode(w, M, rgb, n = 18) {
-  const v = getWorld(w), sp = v.sp;
-  for (let i = 0; i < n; i++) {
-    const S = mul(mul(mul(M, sp.trans(1, v.dim.body)), sp.rot(0, 2, Math.random() * 6.3)), sp.rot(1, 2, Math.random() * 3 - 1.5));
-    sparks.push({ w, B: S, age: 0, life: 0.4 + Math.random() * 0.4, v: (1 + Math.random() * 2) * v.W.scale, rgb });
-  }
+// death effect (fx.js): sparks, a burst of the player's colour, small gibs
+function explode(w, M, rgb, y = 0) {
+  const v = getWorld(w);
+  gibs(w, mul(M, v.sp.trans(1, y)), rgb, v.dim.body);
 }
 
 // Show remote r as it was at server time t: geodesic interpolation between
@@ -302,7 +299,7 @@ function interpolate(r, t) {
     if (r.M) hear('portal', r.w, pos(r.M), 0.8);
     if (s.M) hear('portal', s.w, pos(s.M), 0.8);
   }
-  if (s.dead && !r.dead && r.M && r.w === s.w) explode(r.w, r.M, r.rgb);
+  if (s.dead && !r.dead && r.M && r.w === s.w) explode(r.w, r.M, r.rgb, r.y);
   Object.assign(r, s);
 }
 
@@ -357,9 +354,6 @@ function update(dt) {
   }
   bullets = bullets.filter((b) => !b.dead && b.age < ARSENAL.rl.life);
 
-  for (const s of sparks) { s.B = mul(s.B, getWorld(s.w).sp.trans(2, -s.v * dt)); s.age += dt; }
-  sparks = sparks.filter((s) => s.age < s.life);
-
   hudDt += dt;
   sendState(dt);
 
@@ -394,7 +388,6 @@ function renderWorld(v, V, sign, clip = null) {
   if (sign < 0 && v === view && !clip && !me.dead) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
   v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
-  for (const s of sparks) if (s.w === v.key) draw(m.bullet, s.B, s.rgb, { glow: 1 });
   drawWeaponFx(v);
 }
 
@@ -555,7 +548,7 @@ else {
   initSettings(settings, (s) => { setVolume(s.vol); setAnnouncer(s.announcer); });
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
-    get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
+    get playing() { return playing; }, get bullets() { return bullets; },
     remotes, net, camera, centerOf, flash, explode, takeHit, confirmHit,
     knock: (from, strength) => applyKnock(view, me, from, strength),
     serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(),

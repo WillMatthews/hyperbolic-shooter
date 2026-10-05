@@ -1,31 +1,64 @@
-// Server-side bots. They live in `players` like humans (ws = null), walk with
-// the same collision test and fire the ARSENAL. Hitscan (mg/lg/rg) is
-// resolved here against current positions and relayed as 'fire' for visuals;
-// rockets are simulated here, relayed as 'shot', and detonate with a 'boom'
-// from which human victims work out their own splash (bots get theirs here).
+// Server-side bots. They live in `players` like humans (ws = null), move with
+// the humans' Q3 pmove (public/movement.js) and fire the ARSENAL. Hitscan
+// (mg/lg/rg) is resolved here against current positions, continued through
+// portals, and relayed as 'fire' for visuals; rockets are simulated here,
+// relayed as 'shot', and detonate with a 'boom' from which human victims work
+// out their own splash (bots get theirs here).
 //
 // Each bot picks the nearest opponent and a weapon for the range (among those
-// it has ammo for), now and then heads for an item it wants, leads its target
-// from its observed velocity, holds fire while scenery blocks the geodesic to
-// it, and has its own skill (reaction time, aim noise and wobble, strafe rhythm).
+// it has ammo for), now and then heads for an item it wants. Aim is
+// deliberately human: the bot tracks a lagged estimate of the target (position
+// and velocity filters, so strafe reversals fool it for a moment), turns its
+// view at a capped rate, holds fire while turning fast, and its noise grows
+// with the target's angular speed. Difficulty: HYPO_BOT_SKILL 1–5 (Q3's
+// "I Can Win" … "Nightmare!"), default 2 ("Hurt Me Plenty").
 
-import { ORIGIN, mul, pos, walkable, solidAt } from './public/geom.js';
+import { ORIGIN, mul, pos, solidAt, TOWER_H } from './public/geom.js';
 import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, newKit, useful } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
+import { pmove } from './public/movement.js';
+import { raySegments } from './public/portalgeo.js';
 
 const RL = ARSENAL.rl;
 const SELF_SPLASH = 0.5;   // own rockets hurt half (as for humans)
-const TRACE_MAX = 8;       // player units a missed hitscan ray is traced for visuals
+const TRACE_MAX = 12;      // player units a hitscan ray is traced against scenery
 const SPAWN_PROT = 1000;   // ms, a fresh bot can't be hit
 const MIN_PEOPLE = +(process.env.HYPO_BOTS ?? 3); // humans + bots per occupied world
 const RESPAWN = 2;         // s
 const NEAR = 1, FAR = 1.6; // preferred range band, player units
-const TURN = 3.2;          // rad/s
 const STICKY = 0.75;       // current target's distance multiplier when re-choosing
 const LOS_EVERY = 0.12;    // s between line-of-sight checks
 const LEAD = process.env.HYPO_BOT_LEAD !== '0'; // A/B switch for tests
+const SUBSTEPS = 2;        // pmove steps per server tick
+const TAU = 2 * Math.PI;
 const rand = (a, b) => a + Math.random() * (b - a);
 const clamp = (x, a) => Math.max(-a, Math.min(a, x));
+const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) * 1.41; // ~N(0,1), bounded
+const angle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
+// Difficulty table, index = skill − 1.
+const LEVELS = {
+  react:    [0.95, 0.65, 0.48, 0.36, 0.24], // s before the first shot at a new target
+  turn:     [2.4, 3.4, 4.6, 6.2, 9], // max view turn rate, rad/s
+  posLag:   [0.3, 0.2, 0.14, 0.09, 0.05], // s: position estimate's time constant
+  velLag:   [0.7, 0.5, 0.35, 0.22, 0.12], // s: velocity estimate's (strafe reversals)
+  noise:    [0.13, 0.09, 0.065, 0.045, 0.025], // rad of base aim noise
+  angNoise: [0.25, 0.18, 0.12, 0.08, 0.05], // rad per rad/s of the target's angular speed
+  lgWob:    [0.16, 0.12, 0.09, 0.06, 0.035], // rad: lightning gun tracking wander
+  holdTurn: [1.3, 1.7, 2.3, 3, 4.2], // rad/s: no shooting while the view turns faster
+  settle:   [0.6, 0.45, 0.32, 0.22, 0.12], // s on target, nearly still, before a rail shot
+  burst:    [[0.25, 0.5], [0.35, 0.7], [0.5, 1], [0.7, 1.3], [1, 1.8]], // mg/lg trigger held, s
+  pause:    [[0.8, 1.4], [0.6, 1.1], [0.45, 0.8], [0.3, 0.6], [0.15, 0.35]], // between bursts
+  hesitate: [[0.5, 1.2], [0.35, 0.9], [0.2, 0.6], [0.1, 0.4], [0, 0.2]], // extra wait after rg/rl/sg
+  rocket:   [0.1, 0.15, 0.2, 0.25, 0.3],      // chance of a rocket at mid range per weapon choice
+  feet:     [0.15, 0.35, 0.6, 0.8, 0.95],    // chance a rocket goes for the feet (splash) rather than the body
+  lead:     [0.6, 0.75, 0.85, 0.92, 1], // fraction of a rocket's lead used
+  dodge:    [0.6, 1.2, 2, 3, 4.5], // per s: chance to side-step when aimed at
+  jump:     [0.12, 0.2, 0.3, 0.4, 0.55], // per s: combat hops
+  strafe:   [[0.9, 1.8], [0.7, 1.5], [0.5, 1.2], [0.4, 1], [0.3, 0.8]], // s between strafe flips
+  bhop:     [0, 1, 1, 1, 1], // bunny-hop when travelling
+};
+export const BOT_SKILL = Math.max(1, Math.min(5, Math.round(+process.env.HYPO_BOT_SKILL || 2)));
 
 export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, newId, colors }) {
   let rockets = []; // {w, B, age, owner, bid}
@@ -36,18 +69,17 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const s = W.layout.spawns, t = s[Math.floor(Math.random() * s.length)];
     return W.sp.planeFix(mul(t.M, W.sp.rot(0, 2, rand(0, 2 * Math.PI))));
   };
-  const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + PLAYER.body * W.world.scale);
+  const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + PLAYER.body * W.W.scale);
 
-  // 0 = rookie, 1 = sharp; everything else follows from it with some jitter
+  // The level's numbers with ±12 % per-bot jitter, so a lobby isn't uniform.
   function skillOf() {
-    const k = Math.random();
+    const i = BOT_SKILL - 1, j = () => rand(0.88, 1.12), L = LEVELS;
+    const pair = (p) => p[i].map((x) => x * j());
     return {
-      react: rand(0.25, 0.4) + (1 - k) * 0.35,      // s before the first shot at a new target
-      noise: rand(0.012, 0.02) + (1 - k) * 0.035,   // rad of aim noise
-      strafe: [0.6 + (1 - k) * 1.2, 1.4 + (1 - k) * 1.8], // s between strafe flips
-      rate: 0.85 + (1 - k) * 0.4,                   // fire interval multiplier
-      lead: 0.75 + k * 0.25,                        // fraction of the predicted lead used
-      wobble: 0.05 + (1 - k) * 0.08,                // rad of slow hitscan tracking error
+      react: L.react[i] * j(), turn: L.turn[i] * j(), posLag: L.posLag[i] * j(), velLag: L.velLag[i] * j(),
+      noise: L.noise[i] * j(), angNoise: L.angNoise[i] * j(), lgWob: L.lgWob[i] * j(), holdTurn: L.holdTurn[i] * j(),
+      settle: L.settle[i] * j(), burst: pair(L.burst), pause: pair(L.pause), hesitate: pair(L.hesitate),
+      lead: Math.min(1, L.lead[i] * j()), feet: L.feet[i], rocket: L.rocket[i], dodge: L.dodge[i] * j(), jump: L.jump[i] * j(), strafe: pair(L.strafe), bhop: L.bhop[i],
     };
   }
 
@@ -59,9 +91,10 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const M = spawnFrame(W);
     players.set(id, {
       id, ws: null, bot: true, name, color: colors[id % colors.length], w: W.key, M, m: Array.from(M),
-      pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT,
-      respawnT: 0, strafe: 1, strafeT: rand(1, 3), fireT: rand(0.6, 1.2), wander: 0, wepT: 0, burstT: rand(0.6, 1.4), wob: rand(0, 6),
-      skill: skillOf(), tgt: null, seen: 0, track: null, losT: 0, los: true, goal: null, goalT: rand(0.5, 2), ...newKit(),
+      pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: PLAYER.maxHp, score: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT,
+      respawnT: 0, strafe: 1, strafeT: rand(1, 3), fireT: rand(0.6, 1.2), wander: 0, wepT: 0, burstT: 0, wob: rand(0, 6),
+      skill: skillOf(), tgt: null, seen: 0, track: null, est: null, losT: 0, los: true, turnW: 0, onT: 0, stuckT: 0, hopSide: 1, dodgeT: 0,
+      goal: null, goalT: rand(0.5, 2), ...newKit(),
     });
     feed(`${name} (bot) entered ${W.world.name.toLowerCase()} space`);
   }
@@ -86,41 +119,50 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   const alive = (v, w) => !v.dead && v.m && v.w === w && !((v.protUntil || 0) > Date.now());
 
   // Weapon for a range (player units): rail far, lightning close, machinegun
-  // between, and now and then a rocket.
-  function chooseWeapon(d) {
-    if (d > 0.8 && d < 3 && Math.random() < 0.25) return 'rl';
+  // between, and now and then (more often for better bots) a rocket.
+  function chooseWeapon(d, sk) {
+    if (d > 0.8 && d < 3 && Math.random() < sk.rocket) return 'rl';
     return d > 2.6 ? 'rg' : d < 1.3 ? 'lg' : 'mg';
   }
   // ...filtered to what b has ammo for: else the next best for the range
   const usable = (b, k) => b.has[k] && b.ammo[k] >= 1;
   function armedWeapon(b, d) {
-    const w = chooseWeapon(d);
+    const w = chooseWeapon(d, b.skill);
     if (usable(b, w)) return w;
     const order = d > 2.6 ? ['rg', 'mg', 'rl', 'sg'] : d < 1.3 ? ['lg', 'sg', 'mg', 'rl', 'rg'] : ['mg', 'sg', 'rl', 'rg', 'lg'];
     return order.find((k) => usable(b, k) && (k !== 'lg' || d < ARSENAL.lg.range * 0.9)) || null;
   }
 
-  // How far a ray from B gets before scenery stops it (curvature units).
+  // How far a ray from B gets before scenery stops it (curvature units). In
+  // K <= 0 a ray climbing above the towers never comes back down.
   function traceLen(W, B, max) {
-    const { sp } = W, sc = W.world.scale, step = 0.05 * sc;
-    for (let t = step; t < max; t += step)
-      if (solidAt(sp, W.tiling, sp.apply(B, [0, 0, -sp.S(t), sp.C(t)]), sc)) return t;
+    const { sp } = W, sc = W.world.scale, step = 0.05 * sc, top = TOWER_H * sc;
+    let hPrev = -Infinity;
+    for (let t = step; t < max; t += step) {
+      const p = sp.apply(B, [0, 0, -sp.S(t), sp.C(t)]), h = sp.height(p);
+      if (sp.K <= 0 && h > top && h > hPrev) return max;
+      hPrev = h;
+      if (solidAt(sp, W.tiling, p, sc)) return t;
+    }
     return max;
   }
+  const lapCap = (W) => (W.world.K > 0 ? TAU - 0.35 * W.world.scale : Infinity);
 
-  // Fire n rounds of b's weapon this tick along (yaw, pitch) from the eye.
-  function fire(b, W, yaw, pitch, n) {
+  // Fire n rounds of b's weapon this tick from eye frame E along (yaw, pitch)
+  // relative to it; noise is the aim error (rad) for this volley.
+  function fire(b, W, E, yaw, pitch, n, noise) {
     const { sp } = W, sc = W.world.scale, sk = b.skill, key = b.wep, wep = ARSENAL[key];
     n = Math.min(n, b.ammo[key] || 0);
     if (!b.has[key] || n < 1) return;
     b.ammo[key] -= n;
-    const jit = () => rand(0.5, 1) * sk.noise * (Math.random() < 0.5 ? -1 : 1);
-    // hitscan has no flight time to hide behind: add a slow tracking wobble
-    const wob = wep.hitscan ? sk.wobble * (key === 'lg' ? 1.5 : 1) : 0;
-    const sa = Math.random() * 2 * Math.PI, sr = (wep.spread || 0) * Math.sqrt(Math.random()); // the weapon's own cone
-    const ey = yaw + jit() + wob * Math.sin(b.wob) + sr * Math.cos(sa), ep = pitch + jit() + wob * 0.6 * Math.sin(b.wob * 1.37 + 1) + sr * Math.sin(sa);
-    const E = mul(mul(mul(b.M, sp.trans(1, PLAYER.eye * sc)), sp.rot(0, 2, ey)), sp.rot(1, 2, ep));
-    const B = sp.renorm(mul(E, sp.trans(2, -0.12 * sc)));
+    let ny = noise * gauss(), np = noise * gauss() * 0.7;
+    if (key === 'lg') { // a slow wander on top: the beam drifts off a target and back
+      const a = sk.lgWob + noise;
+      ny = a * Math.sin(b.wob) + 0.3 * ny; np = a * 0.6 * Math.sin(b.wob * 1.37 + 1) + 0.3 * np;
+    }
+    const sa = Math.random() * TAU, sr = (wep.spread || 0) * Math.sqrt(Math.random()); // the weapon's own cone
+    const F = mul(mul(E, sp.rot(0, 2, yaw + ny + sr * Math.cos(sa))), sp.rot(1, 2, pitch + np + sr * Math.sin(sa)));
+    const B = sp.renorm(mul(F, sp.trans(2, -0.12 * sc)));
     stats.fired[key] += n;
     if (!wep.hitscan) {
       const bid = `b${b.id}:${seq++}`;
@@ -128,22 +170,28 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       broadcast({ t: 'shot', id: b.id, w: b.w, wep: key, frames: [lean(B)], bid });
       return;
     }
-    // authoritative hitscan against current positions; mg/lg stop at the first body, rg pierces
-    const range = Math.min(wep.range * sc, W.world.K > 0 ? 2 * Math.PI - 0.35 * sc : Infinity);
-    const victims = [];
-    for (const v of players.values()) {
-      if (v === b || !alive(v, b.w)) continue;
-      const along = rayHit(sp, B, range, centre(W, v), PLAYER.hitR * sc);
-      if (along >= 0) victims.push({ v, along });
+    // authoritative hitscan against current positions, through portals; mg/lg
+    // stop at the first body, rg pierces
+    const segs = raySegments(W, B, wep.range, (v, F, max) => traceLen(v, F, Math.min(max, TRACE_MAX * v.W.scale)), lapCap);
+    const hit = [];
+    let before = 0; // curvature units travelled in earlier worlds, for the announcer
+    for (let i = 0; i < segs.length; i++) {
+      const g = segs[i], gsc = g.v.W.scale, found = [];
+      for (const v of players.values()) {
+        if (v === b || !alive(v, g.w)) continue;
+        const along = rayHit(g.v.sp, g.B, g.len, centre(g.v, v), PLAYER.hitR * gsc);
+        if (along >= 0) found.push({ v, along, from: pos(g.B), info: { K: g.v.W.K, far: before + along, ported: i > 0 } });
+      }
+      before += g.len;
+      found.sort((x, y) => x.along - y.along);
+      if (!wep.pierce && found.length) { hit.push(found[0]); g.len = found[0].along; segs.length = i + 1; break; }
+      hit.push(...found);
     }
-    victims.sort((x, y) => x.along - y.along);
-    let len = traceLen(W, B, Math.min(range, Math.max(TRACE_MAX * sc, (victims.at(-1)?.along ?? 0) + 0.05 * sc)));
-    const hit = victims.filter((h) => h.along < len);
-    if (key !== 'rg' && hit.length) { hit.length = 1; len = hit[0].along; }
-    broadcast({ t: 'fire', id: b.id, w: b.w, wep: key, frames: [lean(B)], lens: [r6(len)] });
-    for (const { v } of hit) {
+    const hops = segs.length > 1 ? [segs.slice(1).map((g) => ({ w: g.w, f: lean(g.B), len: r6(g.len) }))] : undefined;
+    broadcast({ t: 'fire', id: b.id, w: b.w, wep: key, frames: [lean(B)], lens: [r6(segs[0].len)], hops });
+    for (const { v, from, info } of hit) {
       stats.hits[key] += n;
-      hurt(v, wep.dmg * n, b, key, pos(B));
+      hurt(v, wep.dmg * n, b, key, from, info);
     }
   }
 
@@ -189,6 +237,160 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     return true;
   }
 
+  // The lagged target estimate, kept as world points so the bot's own motion
+  // doesn't disturb it: p is where it thinks the target is, a where it will be
+  // 0.1 s later (its velocity). Both filters run in the eye frame's log
+  // coordinates: velocity eases toward the observed one over velLag, the
+  // position is predicted with it and eased toward the truth over posLag, so a
+  // steady strafe is tracked but every reversal is overshot for a moment.
+  function estimate(b, tgt, tr, E, Ei, dt, sp) {
+    const sk = b.skill, o = sp.log(sp.apply(Ei, tgt.at));
+    let vObs = [0, 0, 0];
+    if (tr.prev && tr.gap < 0.15) {
+      const a = sp.log(sp.apply(Ei, tr.prev));
+      vObs = o.map((x, i) => (x - a[i]) / Math.max(0.02, tr.span));
+    }
+    let est = b.est;
+    if (!est || est.key !== tgt.key) est = b.est = { key: tgt.key, p: tgt.at, a: tgt.at };
+    let e = sp.log(sp.apply(Ei, est.p));
+    const ea = sp.log(sp.apply(Ei, est.a));
+    const kv = 1 - Math.exp(-dt / sk.velLag), kp = 1 - Math.exp(-dt / sk.posLag);
+    const v = e.map((x, i) => { const vi = (ea[i] - x) / 0.1; return vi + (vObs[i] - vi) * kv; });
+    e = e.map((x, i) => { const pr = x + v[i] * dt; return pr + (o[i] - pr) * kp; });
+    const at = (c) => sp.apply(E, pos(sp.transl(c)));
+    est.p = at(e);
+    est.a = at(e.map((x, i) => x + v[i] * 0.1));
+    return { e, v, o };
+  }
+
+  // Is p's crosshair on bot b (within the body's angular radius plus a margin)?
+  function aimedAt(W, p, b) {
+    const sp = W.sp, sc = W.W.scale;
+    const T = mul(mul(p.m, sp.trans(1, PLAYER.eye * sc + (p.y || 0))), sp.rot(1, 2, p.pitch || 0));
+    const q = sp.log(sp.apply(sp.inv(T), centre(W, b))), d = Math.hypot(...q);
+    return d > 1e-6 && Math.acos(Math.max(-1, Math.min(1, -q[2] / d))) < 0.06 + (PLAYER.hitR * sc) / d;
+  }
+
+  // Aim at the target, choose the combat movement and say whether to shoot.
+  function combat(b, W, tgt, wep, dt, cmd) {
+    const { sp } = W, sc = W.W.scale, sk = b.skill;
+    const E0 = mul(b.M, sp.trans(1, PLAYER.eye * sc + b.y)), Ei = sp.inv(E0);
+    const tr = observe(b, tgt, dt, sp, sc);
+    const { e, v, o } = estimate(b, tgt, tr, E0, Ei, dt, sp);
+    // rockets: led by the flight time (iterated twice); better bots go for the feet
+    let L = e;
+    if (!wep.hitscan) {
+      if (b.fireT > 0.3 || b.aimFeet === undefined) b.aimFeet = Math.random() < sk.feet;
+      const feet = b.aimFeet ? sp.log(sp.apply(Ei, sp.lift(pos(tgt.p.m), (tgt.p.y || 0) + 0.02 * sc))) : o;
+      const base = e.map((x, i) => x + feet[i] - o[i]);
+      let tf = 0;
+      for (let k = 0; k < 2; k++) {
+        L = base.map((x, i) => x + (LEAD ? v[i] * tf * sk.lead : 0));
+        tf = Math.max(0, Math.hypot(...L) - 0.12 * sc) / (wep.speed * sc);
+      }
+    }
+    // turn the view toward it at a capped rate
+    const dYaw = Math.atan2(L[0], -L[2]), dPitch = Math.atan2(L[1], Math.hypot(L[0], L[2]));
+    const ty = clamp(dYaw, sk.turn * dt), tp = clamp(dPitch - b.pitch, sk.turn * dt);
+    b.M = mul(b.M, sp.rot(0, 2, ty));
+    b.pitch += tp;
+    b.turnW += (Math.hypot(ty, tp) / dt - b.turnW) * Math.min(1, dt * 15);
+    const d = Math.hypot(...o), tol = (PLAYER.hitR * sc) / Math.max(d, 1e-6);
+    const err = Math.hypot(angle(dYaw - ty), dPitch - b.pitch);
+    b.onT = err < tol && b.turnW < 0.5 * sk.holdTurn ? b.onT + dt : 0;
+    const vd = v.reduce((s, x, i) => s + x * o[i], 0) / Math.max(d * d, 1e-9);
+    const wT = Math.hypot(...v.map((x, i) => x - vd * o[i])) / Math.max(d, 1e-6); // target's angular speed
+
+    const E = mul(b.M, sp.trans(1, PLAYER.eye * sc + b.y));
+    if ((b.losT -= dt) <= 0) { b.losT = LOS_EVERY; b.los = clear(W, E, sp.log(sp.apply(sp.inv(E), tgt.at))); }
+    if (b.los) {
+      b.blockedT = 0;
+      cmd.fwd = d > FAR * sc ? 1 : d < NEAR * sc ? -1 : 0;
+    } else {
+      // blocked: advance and strafe harder to get round the obstacle; give up after a while
+      cmd.fwd = 1;
+      b.strafeT -= dt;
+      if ((b.blockedT += dt) > 2.5) b.ignore = { key: tgt.key, until: 3 };
+    }
+    // circle-strafe; side-step when the target's crosshair is on us; the odd hop
+    if ((b.strafeT -= dt) <= 0) { b.strafe = -b.strafe; b.strafeT = rand(...sk.strafe); }
+    if ((b.dodgeT -= dt) <= 0 && Math.random() < sk.dodge * dt && aimedAt(W, tgt.p, b)) {
+      b.strafe = -b.strafe; b.strafeT = rand(...sk.strafe); b.dodgeT = 0.3;
+      if (Math.random() < 0.35) cmd.jump = true;
+    }
+    if (Math.random() < sk.jump * dt) cmd.jump = true;
+    cmd.side = b.strafe;
+    // the shot goes along the view; it must be clear of scenery up to the target
+    const u = [0, Math.sin(b.pitch) * d, -Math.cos(b.pitch) * d];
+    return { E, d, err, tol, wT, clear: () => clear(W, E, u) };
+  }
+
+  // Shoot if the trigger is held (bursts for mg/lg), the reaction time has
+  // passed, the view is steady enough and on target for this weapon.
+  function trigger(b, W, wep, dt, a) {
+    const sk = b.skill, key = b.wep;
+    b.fireT -= dt;
+    if (wep.cooldown < 0.2) {
+      if ((b.burstT -= dt) <= 0) { b.firing = !b.firing; b.burstT = rand(...(b.firing ? sk.burst : sk.pause)); }
+    } else b.firing = true;
+    const steady = b.turnW < sk.holdTurn;
+    const onTarget = key === 'rg' ? b.onT >= sk.settle
+      : a.err < (key === 'sg' ? 0.08 : key === 'rl' ? 0.12 : 0.2) + a.tol;
+    if (!(b.firing && b.fireT <= 0 && b.seen >= sk.react && steady && onTarget)) {
+      if (b.fireT < 0) b.fireT = 0;
+      return;
+    }
+    if (!b.los || !a.clear()) { stats.losBlocked++; b.fireT = 0.2; return; }
+    let n = 0;
+    while (b.fireT <= 0 && n < 3) { b.fireT += wep.cooldown; n++; }
+    if (wep.cooldown >= 0.2) b.fireT += rand(...sk.hesitate);
+    fire(b, W, a.E, 0, b.pitch, wep.hitscan ? n : 1, sk.noise + sk.angNoise * a.wT);
+  }
+
+  // No target: roam, bunny-hopping (strafe-jumps: side flips each hop, the
+  // view turns into the strafe while airborne), steering back from the rim.
+  function travel(b, W, dt, cmd) {
+    const { sp, world } = W, sk = b.skill;
+    b.wander = (b.wander + rand(-0.3, 0.3)) * 0.95;
+    let turn = b.wander * dt;
+    cmd.fwd = 1;
+    if (sp.dist(pos(b.M), ORIGIN) > world.arenaR * 0.7) {
+      const q = sp.apply(sp.inv(b.M), ORIGIN);
+      turn = clamp(Math.atan2(q[0], -q[2]), 1.5 * dt);
+    } else if (sk.bhop) {
+      cmd.jump = true;
+      cmd.side = b.hopSide;
+      if (b.y > 0) turn += b.hopSide * 1.4 * dt;
+    }
+    b.M = mul(b.M, sp.rot(0, 2, turn));
+    b.pitch *= 0.9;
+  }
+
+  // Q3 pmove, as humans move. Bots stay in their world: a step through a
+  // portal opening is undone and bounces back.
+  function move(b, W, dt, cmd, hasTgt) {
+    const { sp } = W, sc = W.W.scale, h = dt / SUBSTEPS;
+    for (let i = 0; i < SUBSTEPS; i++) {
+      const save = { M: b.M, vx: b.vx, vz: b.vz, vy: b.vy, y: b.y };
+      const ev = pmove(W, b, h, cmd);
+      if (ev.hop) {
+        Object.assign(b, save, { vx: -save.vx, vz: -save.vz, vf: save.M.slice(), vw: b.w });
+        b.strafe = -b.strafe;
+      }
+      if (ev.jump) b.hopSide = -b.hopSide;
+    }
+    // stuck on scenery: flip the strafe, or turn away when roaming
+    const slow = Math.hypot(b.vx, b.vz) < 0.3 * PLAYER.speed * sc;
+    b.stuckT = (cmd.fwd || cmd.side) && slow && b.y === 0 ? b.stuckT + dt : 0;
+    if (b.stuckT > 0.3) {
+      b.stuckT = 0;
+      b.strafe = -b.strafe;
+      if (!hasTgt) b.M = mul(b.M, sp.rot(0, 2, rand(1.5, 3)));
+    }
+    sp.planeFix(b.M);
+    b.m = Array.from(b.M);
+  }
+
   // ---- item seeking: now and then a bot heads for something it wants (a
   // weapon it lacks, armour, health when hurt, ammo when low), strafing there
   // while it keeps shooting. Returns the goal's world point, or null.
@@ -226,122 +428,41 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   // face, the bot also turns towards it.
   function steer(b, W, g, turn, dt) {
     const sp = W.sp, q = sp.apply(sp.inv(b.M), g), x = q[0], z = -q[2], l = Math.hypot(x, z) || 1;
-    if (turn) b.M = mul(b.M, sp.rot(0, 2, clamp(Math.atan2(x, z), TURN * dt)));
+    if (turn) b.M = mul(b.M, sp.rot(0, 2, clamp(Math.atan2(x, z), b.skill.turn * dt)));
     return [z / l, x / l];
   }
 
   function think(b, W, dt) {
-    const { sp, world } = W, sc = world.scale, sk = b.skill;
+    const { sp } = W, sc = W.W.scale;
     if (b.dead) {
       if ((b.respawnT -= dt) > 0) return;
       b.M = spawnFrame(W);
       b.m = Array.from(b.M);
       b.dead = false;
       b.hp = PLAYER.maxHp;
-      b.track = null;
+      b.track = b.est = b.vf = null;
+      b.y = b.vy = b.vx = b.vz = 0;
       b.goal = null;
       b.protUntil = Date.now() + SPAWN_PROT;
       return;
     }
-    const here = pos(b.M);
     if (b.ignore) b.ignore.until -= dt;
-    const tgt = pickTarget(b, W, here);
-    if (tgt?.key !== b.tgt) { b.tgt = tgt?.key ?? null; b.seen = 0; b.blockedT = 0; b.losT = 0; }
+    const tgt = pickTarget(b, W, pos(b.M));
+    if (tgt?.key !== b.tgt) { b.tgt = tgt?.key ?? null; b.seen = 0; b.blockedT = 0; b.losT = 0; b.onT = 0; }
     b.seen += dt;
-
-    let fwd = 1, side = 0, speed = 0.6, yaw = 0, pitch = 0, shotClear = null;
     b.wob += dt * rand(1.6, 3);
     if (tgt && ((b.wepT -= dt) <= 0 || b.seen === dt || !usable(b, b.wep))) {
       const w = armedWeapon(b, tgt.d / sc);
-      if (w && w !== b.wep) { b.wep = w; b.fireT = Math.max(b.fireT, 0.25); }
+      if (w && w !== b.wep) { b.wep = w; b.fireT = Math.max(b.fireT, 0.25); b.onT = 0; }
       b.wepT = rand(1.2, 2.5);
     }
-    const wep = ARSENAL[b.wep];
-    if (tgt) {
-      const E = mul(b.M, sp.trans(1, PLAYER.eye * sc)), Ei = sp.inv(E);
-      const tr = observe(b, tgt, dt, sp, sc);
-      const c = sp.log(sp.apply(Ei, tgt.at));
-      // rockets go for the feet, for the splash
-      const aim = wep.hitscan ? c : sp.log(sp.apply(Ei, sp.lift(pos(tgt.p.m), (tgt.p.y || 0) + 0.02 * sc)));
-      // Lead: velocity in log coordinates of the eye frame (geodesics from the
-      // eye are straight lines there, so angular lead comes out right), then
-      // extrapolate by the bullet's flight time, iterated twice.
-      let L = aim;
-      if (LEAD && tr.prev) {
-        const a = sp.log(sp.apply(Ei, tr.prev)), v = c.map((x, i) => (x - a[i]) / Math.max(0.02, tr.span));
-        let tf = 0;
-        for (let k = 0; k < 2; k++) {
-          const ahead = tr.gap + tf * sk.lead;
-          L = aim.map((x, i) => x + v[i] * ahead);
-          tf = wep.hitscan ? 0 : Math.max(0, Math.hypot(...L) - 0.12 * sc) / (wep.speed * sc);
-        }
-      }
-      yaw = Math.atan2(L[0], -L[2]);
-      pitch = Math.atan2(L[1], Math.hypot(L[0], L[2]));
-      const turn = clamp(yaw, TURN * dt);
-      b.M = mul(b.M, sp.rot(0, 2, turn));
-      yaw -= turn;
-      b.pitch = pitch;
-      if ((b.losT -= dt) <= 0) { b.losT = LOS_EVERY; b.los = clear(W, E, c); }
-      // the shot itself must be clear too: re-check along the led aim line when ready to fire
-      shotClear = () => clear(W, E, L);
-      const best = Math.hypot(...c);
-      if (b.los) {
-        b.blockedT = 0;
-        fwd = best > FAR * sc ? 1 : best < NEAR * sc ? -1 : 0;
-      } else {
-        // blocked: advance and strafe harder to get round the obstacle; give up after a while
-        fwd = 1;
-        b.strafeT -= dt;
-        if ((b.blockedT += dt) > 2.5) b.ignore = { key: tgt.key, until: 3 };
-      }
-      if ((b.strafeT -= dt) <= 0) { b.strafe = -b.strafe; b.strafeT = rand(...sk.strafe); }
-      side = b.strafe;
-      speed = 1;
-    } else {
-      b.wander = (b.wander + rand(-0.3, 0.3)) * 0.95;
-      let turn = b.wander * dt;
-      if (sp.dist(here, ORIGIN) > world.arenaR * 0.7) {
-        const q = sp.apply(sp.inv(b.M), ORIGIN);
-        turn = clamp(Math.atan2(q[0], -q[2]), 1.5 * dt);
-      }
-      b.M = mul(b.M, sp.rot(0, 2, turn));
-      b.pitch *= 0.9;
-    }
-
-    const goal = seekItem(b, W, here, dt, !!tgt);
-    if (goal) { [fwd, side] = steer(b, W, goal, !tgt, dt); speed = 1; }
-
-    if (fwd || side) {
-      // PLAYER.speed is the players' Q3 run speed (320 qu/s), so full-speed bots keep up
-      const step = (PLAYER.speed * sc * speed * dt) / Math.hypot(fwd, side);
-      const tryMove = (sx, sz) => {
-        const N = sp.planeFix(mul(mul(b.M, sp.trans(0, sx)), sp.trans(2, -sz)));
-        if (!walkable(sp, W.tiling, pos(N), sc)) return false;
-        b.M = N;
-        return true;
-      };
-      if (!tryMove(side * step, fwd * step)) {
-        if (side) { b.strafe = -b.strafe; b.strafeT = rand(...sk.strafe); }
-        if (!tryMove(0, fwd * step) && !tgt) b.M = mul(b.M, sp.rot(0, 2, rand(1.5, 3)));
-      }
-    }
-    sp.planeFix(b.M);
-    b.m = Array.from(b.M);
-
-    // mg/lg fire in bursts; rg/rl one at a time with a little hesitation
-    b.fireT -= dt;
-    if (tgt && b.fireT <= 0 && Math.abs(yaw) < 0.15 && b.seen >= sk.react) {
-      if (!b.los || !shotClear()) { stats.losBlocked++; b.fireT = 0.2; }
-      else {
-        let n = 0;
-        const gap = wep.cooldown * (wep.hitscan && wep.cooldown < 0.2 ? sk.rate : 1);
-        while (b.fireT <= 0 && n < 3) { b.fireT += gap; n++; }
-        if (!(wep.cooldown < 0.2)) b.fireT += rand(0.1, 0.5) * sk.rate;
-        else if ((b.burstT -= gap * n) <= 0) { b.burstT = rand(0.6, 1.4); b.fireT += rand(0.25, 0.6) * sk.rate; }
-        fire(b, W, yaw, pitch, wep.hitscan ? n : 1);
-      }
-    } else if (b.fireT < 0) b.fireT = 0;
+    const wep = ARSENAL[b.wep], cmd = { fwd: 0, side: 0, jump: false };
+    if (tgt) trigger(b, W, wep, dt, combat(b, W, tgt, wep, dt, cmd));
+    else { travel(b, W, dt, cmd); b.turnW = 0; }
+    // an item it wants overrides the movement (still facing and shooting the target)
+    const goal = seekItem(b, W, pos(b.M), dt, !!tgt);
+    if (goal) [cmd.fwd, cmd.side] = steer(b, W, goal, !tgt, dt);
+    move(b, W, dt, cmd, !!tgt);
     W.layout.pickups.forEach((s) => pickups.take(b, s.id)); // whatever it walks over and can use
   }
 
