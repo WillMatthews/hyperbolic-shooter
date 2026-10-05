@@ -347,11 +347,12 @@ function insideTile(sp, tiling, t, pt) {
 // Carry an isometry M from portal A (space spA, frame inverse PAinv) to
 // portal B (space spB, frame PB), preserving its offset and orientation
 // relative to the portal. Exact on the portal plane, approximate elsewhere.
-export function transfer(spA, PAinv, spB, PB, M) {
+// k scales the offset (ratio of world scales, so player units are preserved).
+export function transfer(spA, PAinv, spB, PB, M, k = 1) {
   const local = mul(PAinv, M);
   const v = spA.log(pos(local));
   const R = mul(spA.inv(spA.transl(v)), local);
-  return spB.renorm(mul(PB, mul(spB.transl(v), R)));
+  return spB.renorm(mul(PB, mul(spB.transl(v.map((x) => x * k)), R)));
 }
 
 // Is a 3D point inside solid scenery (floor in K<=0, arena wall, tower, pillar)?

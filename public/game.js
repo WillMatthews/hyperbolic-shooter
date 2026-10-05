@@ -3,6 +3,7 @@ import { WEAPONS, DRONE } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, setVolume } from './audio.js';
+import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
 
 const $ = (id) => document.getElementById(id);
 const WHITE = [1, 1, 1];
@@ -186,7 +187,7 @@ function approach(sp, obj, rate, scale) {
 }
 
 function move(dt) {
-  const sp = view.sp, d = view.dim;
+  const sp = view.sp, d = view.dim, from = pos(me.M);
   const fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
   const side = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
   const turn = (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0);
@@ -195,11 +196,18 @@ function move(dt) {
     const step = (d.speed * dt) / Math.hypot(fwd, side);
     const tryMove = (sx, sz) => {
       const N = sp.planeFix(mul(mul(me.M, sp.trans(0, sx)), sp.trans(2, -sz)));
-      if (!walkable(sp, view.T, pos(N), view.W.scale)) return false;
+      if (!walkable(sp, view.T, pos(N), view.W.scale) || blocked(view, pos(N))) return false;
       me.M = N;
       return true;
     };
     if (!tryMove(side * step, fwd * step)) tryMove(side * step, 0) || tryMove(0, fwd * step);
+    const h = hop(view, from, me.M);
+    if (h) {
+      me.y *= h.k; me.vy *= h.k;
+      enterWorld(h.dest, h.M);
+      announce(view);
+      sfx('portal');
+    }
   }
   if (keys.has('Space') && me.y === 0) me.vy = d.jump;
 }
@@ -224,9 +232,10 @@ function update(dt) {
 
   const myC = centerOf(view, me.M, me.y);
   for (const b of bullets) {
-    const v = getWorld(b.w), bsp = v.sp, sc = v.W.scale, wep = WEAPONS[b.wep] || WEAPONS.rifle;
+    const v = getWorld(b.w), bsp = v.sp, sc = v.W.scale, wep = WEAPONS[b.wep] || WEAPONS.rifle, b0 = pos(b.B);
     b.B = bsp.renorm(mul(b.B, bsp.trans(2, -wep.speed * sc * dt)));
     b.age += dt;
+    if (bulletHop(b, b0)) continue;
     const bp = pos(b.B);
     if (solidAt(bsp, v.T, bp, sc)) {
       b.dead = true;
@@ -299,8 +308,10 @@ function render() {
   gl.clearColor(W.sky[0], W.sky[1], W.sky[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
-  V = view.sp.inv(camera());
+  const C = camera();
+  V = view.sp.inv(C);
   for (const sign of W.K > 0 ? [1, -1] : [1]) renderWorld(view, V, sign);
+  renderPortals(view, C, V, renderWorld);
   drawHUD();
 }
 
@@ -344,6 +355,7 @@ function drawMinimap() {
     }
   }
   mm.stroke();
+  minimapPortals(mm, view, toS);
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
   for (const d of worldDrones(me.w).values()) dot(pos(d.M), '#ff4d6d', 3);
   for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
@@ -386,6 +398,7 @@ function drawHUD() {
     if (sp.dist(p, ORIGIN) > view.W.cull * 0.7) continue;
     tag(p, `${r.name} ${'▮'.repeat(Math.ceil(r.hp / 25))}`, r.color);
   }
+  portalTags(view, V, tag);
   flushTags();
 
   const sc = $('scores');

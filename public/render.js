@@ -157,7 +157,8 @@ export class Builder {
 
 // ---- per-pass draw state
 
-export const R = { V: null, view: null, proj: [1, 1], clip: null };
+// skip: a portal whose film must not be drawn (the one being looked through)
+export const R = { V: null, view: null, proj: [1, 1], clip: null, sign: 1, skip: null };
 const f32 = new Float32Array(16);
 const NO_CLIP = [0, 0, 0, 0];
 
@@ -165,7 +166,7 @@ const NO_CLIP = [0, 0, 0, 0];
 export function beginPass(view, V, sign, clip = null) {
   const { U } = main, W = view.W;
   gl.useProgram(main.p);
-  R.V = V; R.view = view; R.clip = clip;
+  R.V = V; R.view = view; R.clip = clip; R.sign = sign;
   gl.uniform2fv(U.uProj, R.proj);
   gl.uniform1f(U.uK, W.K);
   gl.uniform1f(U.uDepthMax, W.depthMax);
