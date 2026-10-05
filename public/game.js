@@ -1,0 +1,458 @@
+import { WORLDS, ORIGIN, walkable, solidAt, mul, pos, fmtK } from './geom.js';
+import { WEAPONS, DRONE } from './shared.js';
+import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
+import { getWorld } from './world.js';
+import { sfx, setVolume } from './audio.js';
+
+const $ = (id) => document.getElementById(id);
+const WHITE = [1, 1, 1];
+const hexRGB = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+
+// ---------------------------------------------------------------- state
+//
+// One match spans every world. Everything that lives in a world carries its
+// key in `w`; `view` is the WorldView the local player is standing in.
+
+let view = null;
+let me = null;
+let myId = 0, myColor = '#ffcc33', myName = 'anon';
+const remotes = new Map();                  // id → remote player (human or bot)
+const drones = new Map();                   // world key → Map(id → drone)
+let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
+let sparks = [];                            // {w, B, age, life, v, rgb}
+let ws = null, playing = false, wantPlay = false, bulletSeq = 0;
+const settings = { sens: 1, fov: 75, vol: 0.8 };
+
+const worldDrones = (key) => drones.get(key) || drones.set(key, new Map()).get(key);
+
+function enterWorld(key, M) {
+  view = getWorld(key);
+  me.w = key;
+  me.M = M || view.randomSpawn();
+  me.hurt.clear();
+  $('world-label').innerHTML = `<b>${view.W.name}</b> &nbsp; K = ${fmtK(view.W)}`;
+  document.body.style.background = `rgb(${view.W.sky.map((x) => x * 255).join(',')})`;
+  net({ t: 'world', w: key });
+}
+
+function newPlayer(key) {
+  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, hp: 100, score: 0, deaths: 0, fireT: 0, wep: 'rifle', hurt: new Set() };
+  bullets = []; sparks = [];
+  enterWorld(key);
+}
+
+function respawn() {
+  me.M = view.randomSpawn();
+  me.y = 0; me.vy = 0; me.pitch = 0;
+}
+
+// ---------------------------------------------------------------- networking
+
+function connect() {
+  if (ws) { ws.onclose = null; ws.close(); }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  $('status').textContent = 'connecting…';
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ t: 'join', name: myName, w: me.w }));
+    $('status').textContent = 'online';
+  };
+  ws.onclose = () => { $('status').textContent = 'disconnected — reload to rejoin'; };
+  ws.onmessage = (e) => onMsg(JSON.parse(e.data));
+}
+const net = (msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+
+function onMsg(msg) {
+  switch (msg.t) {
+    case 'welcome':
+      myId = msg.id; myColor = msg.color;
+      break;
+    case 'snap': {
+      const seen = new Set();
+      for (const p of msg.p) {
+        if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.deaths = p.deaths; continue; }
+        seen.add(p.id);
+        let r = remotes.get(p.id);
+        if (!r) remotes.set(p.id, (r = { M: null, target: null }));
+        if (r.w !== p.w) r.M = null; // changed world: snap, don't interpolate
+        Object.assign(r, { w: p.w, name: p.name, color: p.color, rgb: hexRGB(p.color), pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, deaths: p.deaths, bot: p.bot, dead: p.dead, wep: p.wep });
+        r.target = p.m ? Float64Array.from(p.m) : null;
+        if (!r.M && r.target) r.M = r.target.slice();
+      }
+      for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
+      for (const [key, list] of Object.entries(msg.d)) {
+        const map = worldDrones(key), dseen = new Set();
+        for (const d of list) {
+          dseen.add(d.id);
+          let o = map.get(d.id);
+          if (!o) map.set(d.id, (o = { M: Float64Array.from(d.m), spin: Math.random() * 6 }));
+          o.target = Float64Array.from(d.m);
+        }
+        for (const id of map.keys()) if (!dseen.has(id)) map.delete(id);
+      }
+      for (const key of drones.keys()) if (!(key in msg.d)) drones.delete(key);
+      break;
+    }
+    case 'shot': {
+      const r = remotes.get(msg.id);
+      msg.frames.forEach((b, i) =>
+        bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep: msg.wep, rgb: r ? r.rgb : WHITE }));
+      if (msg.w === me.w) sfx('shot', 0.3);
+      break;
+    }
+    case 'gone':
+      bullets = bullets.filter((b) => b.bid !== msg.bid);
+      break;
+    case 'pop':
+      explode(msg.w, Float64Array.from(msg.m), [1, 0.4, 0.5]);
+      if (msg.w === me.w) sfx('boom', 0.7);
+      break;
+    case 'died':
+      explode(me.w, me.M, hexRGB(myColor));
+      respawn();
+      flash(1);
+      sfx('die');
+      break;
+    case 'feed': {
+      const d = document.createElement('div');
+      d.textContent = msg.text;
+      $('feed').prepend(d);
+      while ($('feed').children.length > 6) $('feed').lastChild.remove();
+      break;
+    }
+    case 'leave':
+      remotes.delete(msg.id);
+      break;
+  }
+}
+
+// ---------------------------------------------------------------- input
+
+const keys = new Set();
+let firing = false;
+addEventListener('keydown', (e) => {
+  if (e.code === 'Tab') e.preventDefault();
+  if (document.activeElement?.tagName === 'INPUT') return;
+  keys.add(e.code);
+});
+addEventListener('keyup', (e) => keys.delete(e.code));
+addEventListener('blur', () => { keys.clear(); firing = false; });
+canvas.addEventListener('mousedown', (e) => {
+  if (e.button !== 0 || !playing) return;
+  firing = true;
+  if (me.fireT <= 0) fire();
+});
+addEventListener('mouseup', () => (firing = false));
+addEventListener('mousemove', (e) => {
+  if (!playing || document.pointerLockElement !== canvas) return;
+  const s = 0.0022 * settings.sens;
+  me.M = mul(me.M, view.sp.rot(0, 2, e.movementX * s));
+  me.pitch = Math.max(-1.5, Math.min(1.5, me.pitch - e.movementY * s));
+});
+
+// ---------------------------------------------------------------- simulation
+
+function camera() {
+  const sp = view.sp;
+  return mul(mul(me.M, sp.trans(1, view.dim.eye + me.y)), sp.rot(1, 2, me.pitch));
+}
+const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
+
+function fire() {
+  const wep = WEAPONS[me.wep], sp = view.sp, sc = view.W.scale;
+  me.fireT = wep.cooldown;
+  const B = sp.renorm(mul(mul(camera(), sp.trans(0, 0.05 * sc)), sp.trans(2, -0.12 * sc)));
+  const bid = `${myId}:${bulletSeq++}`;
+  bullets.push({ w: me.w, B, age: 0, owner: myId, bid: `${bid}.0`, wep: me.wep, rgb: hexRGB(myColor) });
+  net({ t: 'shot', w: me.w, wep: me.wep, frames: [Array.from(B)], bid });
+  sfx('shot');
+}
+
+function explode(w, M, rgb, n = 18) {
+  const v = getWorld(w), sp = v.sp;
+  for (let i = 0; i < n; i++) {
+    const S = mul(mul(mul(M, sp.trans(1, DRONE.height * v.W.scale)), sp.rot(0, 2, Math.random() * 6.3)), sp.rot(1, 2, Math.random() * 3 - 1.5));
+    sparks.push({ w, B: S, age: 0, life: 0.4 + Math.random() * 0.4, v: (1 + Math.random() * 2) * v.W.scale, rgb });
+  }
+}
+
+function approach(sp, obj, rate, scale) {
+  if (!obj.target) return;
+  if (sp.dist(pos(obj.M), pos(obj.target)) > 1.5 * scale) { obj.M = obj.target.slice(); return; }
+  const a = Math.min(1, rate);
+  for (let i = 0; i < 16; i++) obj.M[i] += (obj.target[i] - obj.M[i]) * a;
+  sp.planeFix(obj.M);
+}
+
+function move(dt) {
+  const sp = view.sp, d = view.dim;
+  const fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+  const side = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+  const turn = (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0);
+  if (turn) me.M = mul(me.M, sp.rot(0, 2, turn * 2.2 * dt));
+  if (fwd || side) {
+    const step = (d.speed * dt) / Math.hypot(fwd, side);
+    const tryMove = (sx, sz) => {
+      const N = sp.planeFix(mul(mul(me.M, sp.trans(0, sx)), sp.trans(2, -sz)));
+      if (!walkable(sp, view.T, pos(N), view.W.scale)) return false;
+      me.M = N;
+      return true;
+    };
+    if (!tryMove(side * step, fwd * step)) tryMove(side * step, 0) || tryMove(0, fwd * step);
+  }
+  if (keys.has('Space') && me.y === 0) me.vy = d.jump;
+}
+
+function update(dt) {
+  if (playing) {
+    move(dt);
+    if (firing && me.fireT <= 0) fire();
+  }
+  me.fireT -= dt;
+  const sp = view.sp, d = view.dim;
+  sp.planeFix(me.M);
+  me.vy -= d.grav * dt;
+  me.y = Math.max(0, me.y + me.vy * dt);
+  if (me.y === 0) me.vy = Math.max(0, me.vy);
+
+  for (const r of remotes.values()) if (r.M) approach(getWorld(r.w).sp, r, dt * 12, getWorld(r.w).W.scale);
+  for (const [key, map] of drones) {
+    const v = getWorld(key);
+    for (const dr of map.values()) { approach(v.sp, dr, dt * 10, v.W.scale); dr.spin += dt * 2; }
+  }
+
+  const myC = centerOf(view, me.M, me.y);
+  for (const b of bullets) {
+    const v = getWorld(b.w), bsp = v.sp, sc = v.W.scale, wep = WEAPONS[b.wep] || WEAPONS.rifle;
+    b.B = bsp.renorm(mul(b.B, bsp.trans(2, -wep.speed * sc * dt)));
+    b.age += dt;
+    const bp = pos(b.B);
+    if (solidAt(bsp, v.T, bp, sc)) {
+      b.dead = true;
+      sparks.push({ w: b.w, B: b.B, age: 0, life: 0.15, v: 0, rgb: b.rgb });
+      continue;
+    }
+    if (b.owner === myId) {
+      for (const [id, dr] of worldDrones(b.w))
+        if (bsp.dist(bp, bsp.lift(pos(dr.M), DRONE.height * sc)) < DRONE.radius * sc) {
+          net({ t: 'npc', kind: 'drone', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
+          b.dead = true;
+          explode(b.w, dr.M, [1, 0.9, 0.5], 6);
+          sfx('hit');
+          break;
+        }
+    }
+    if (!b.dead && b.w === me.w && (b.owner !== myId || b.age > 0.4) && sp.dist(bp, myC) < d.hitR) {
+      net({ t: 'hit', by: b.owner, wep: b.wep, dmg: wep.dmg, bid: b.bid });
+      b.dead = true;
+      flash(0.6);
+      sfx('hurt');
+    }
+  }
+  bullets = bullets.filter((b) => !b.dead && b.age < (WEAPONS[b.wep] || WEAPONS.rifle).life);
+
+  for (const [id, dr] of worldDrones(me.w))
+    if (!me.hurt.has(id) && sp.dist(sp.lift(pos(dr.M), DRONE.height * view.W.scale), myC) < (DRONE.radius + 0.05) * view.W.scale) {
+      me.hurt.add(id);
+      net({ t: 'hit', wep: 'drone', drone: id, w: me.w });
+      flash(0.8);
+      sfx('hurt');
+    }
+
+  for (const s of sparks) { s.B = mul(s.B, getWorld(s.w).sp.trans(2, -s.v * dt)); s.age += dt; }
+  sparks = sparks.filter((s) => s.age < s.life);
+
+  netT -= dt;
+  if (netT <= 0) {
+    netT = 0.05;
+    net({ t: 's', m: Array.from(me.M), pitch: me.pitch, y: me.y, wep: me.wep });
+  }
+}
+let netT = 0;
+
+// ---------------------------------------------------------------- draw
+
+// Draw everything in world v as seen through view matrix V.
+// sign = -1 is the spherical long-way-round pass; clip limits drawing to one
+// side of a plane (used for portal views).
+function renderWorld(v, V, sign, clip = null) {
+  beginPass(v, V, sign, clip);
+  v.drawStatic();
+  const m = v.meshes, sp = v.sp, sc = v.W.scale;
+  for (const r of remotes.values())
+    if (r.M && r.w === v.key && !r.dead) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
+  if (sign < 0 && v === view && !clip) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
+  for (const d of worldDrones(v.key).values()) {
+    const bob = Math.sin(d.spin * 1.7) * 0.02 * sc;
+    draw(m.drone, mul(mul(d.M, sp.trans(1, DRONE.height * sc + bob)), sp.rot(0, 2, d.spin)), WHITE);
+  }
+  for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
+  for (const s of sparks) if (s.w === v.key) draw(m.bullet, s.B, s.rgb, { glow: 1 });
+}
+
+let V = null;
+function render() {
+  const [w, h] = resize();
+  setFov(settings.fov, w, h);
+  const W = view.W;
+  gl.clearColor(W.sky[0], W.sky[1], W.sky[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  V = view.sp.inv(camera());
+  for (const sign of W.K > 0 ? [1, -1] : [1]) renderWorld(view, V, sign);
+  drawHUD();
+}
+
+// ---------------------------------------------------------------- HUD
+
+const mm = $('minimap').getContext('2d');
+function mapXY(p) {
+  // Poincaré disk (H), stereographic (S), scaled plane (E); forward is up
+  const W = view.W;
+  if (W.K === 0) return [p[0] / W.mapR, p[2] / W.mapR];
+  const k = W.K > 0 ? 0.42 : 1;
+  const d = 1 + p[3];
+  if (d < 0.05) return null;
+  return [(p[0] / d) * k, (p[2] / d) * k];
+}
+
+function drawMinimap() {
+  const S = 190, Rr = S / 2 - 4, sp = view.sp, W = view.W;
+  mm.setTransform(2, 0, 0, 2, 0, 0);
+  mm.clearRect(0, 0, S, S);
+  mm.save();
+  mm.beginPath();
+  mm.arc(S / 2, S / 2, Rr, 0, 2 * Math.PI);
+  mm.fillStyle = 'rgba(15,8,25,0.55)';
+  mm.fill();
+  mm.clip();
+  const Vp = sp.inv(me.M), here = pos(me.M);
+  const toS = (pt) => { const m = mapXY(sp.apply(Vp, pt)); return m && [S / 2 + m[0] * Rr, S / 2 + m[1] * Rr]; };
+  mm.strokeStyle = 'rgba(255,244,220,0.45)';
+  mm.lineWidth = 0.8;
+  mm.beginPath();
+  for (const t of view.T.tiles) {
+    if (sp.dist(pos(t.M), here) > W.mapR) continue;
+    for (const seg of t.edges) {
+      let prev = null;
+      for (const pt of seg) {
+        const s = toS(pt);
+        if (s && prev) { mm.moveTo(prev[0], prev[1]); mm.lineTo(s[0], s[1]); }
+        prev = s;
+      }
+    }
+  }
+  mm.stroke();
+  const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
+  for (const d of worldDrones(me.w).values()) dot(pos(d.M), '#ff4d6d', 3);
+  for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
+  mm.restore();
+  mm.fillStyle = myColor;
+  mm.beginPath();
+  mm.moveTo(S / 2, S / 2 - 7); mm.lineTo(S / 2 - 5, S / 2 + 5); mm.lineTo(S / 2 + 5, S / 2 + 5);
+  mm.fill();
+}
+
+// Floating HTML labels: call tag() per label each frame, then flushTags().
+let tagN = 0;
+function tag(p, text, color) {
+  const s = toScreen(p);
+  if (!s) return;
+  const box = $('tags');
+  if (box.children.length <= tagN) { const d = document.createElement('div'); d.className = 'tag hud'; box.append(d); }
+  const el = box.children[tagN++];
+  el.style.display = 'block';
+  el.style.left = `${s[0]}px`;
+  el.style.top = `${s[1]}px`;
+  el.style.color = color;
+  el.textContent = text;
+}
+function flushTags() {
+  const box = $('tags');
+  for (let i = tagN; i < box.children.length; i++) box.children[i].style.display = 'none';
+  tagN = 0;
+}
+
+function drawHUD() {
+  drawMinimap();
+  $('hpfill').style.width = `${Math.max(0, me.hp)}%`;
+  $('score').textContent = `${myName}   score ${me.score}   deaths ${me.deaths}   ${WEAPONS[me.wep].name}`;
+
+  const sp = view.sp;
+  for (const r of remotes.values()) {
+    if (!r.M || r.w !== me.w || r.dead) continue;
+    const p = sp.apply(mul(V, r.M), sp.fermi(0, 0.4 * view.W.scale + r.y, 0));
+    if (sp.dist(p, ORIGIN) > view.W.cull * 0.7) continue;
+    tag(p, `${r.name} ${'▮'.repeat(Math.ceil(r.hp / 25))}`, r.color);
+  }
+  flushTags();
+
+  const sc = $('scores');
+  sc.style.display = keys.has('Tab') ? 'block' : 'none';
+  if (keys.has('Tab')) {
+    const rows = [{ name: myName, color: myColor, score: me.score, deaths: me.deaths, w: me.w }, ...remotes.values()].sort((a, b) => b.score - a.score);
+    sc.innerHTML = `<table><tr><th>player</th><th>world</th><th>score</th><th>deaths</th></tr>${rows
+      .map((r) => `<tr style="color:${r.color}"><td>${esc(r.name)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${WORLDS[r.w]?.name || ''}</td><td>${r.score}</td><td>${r.deaths}</td></tr>`).join('')}</table>`;
+  }
+}
+
+let flashT = 0;
+function flash(a) { $('flash').style.opacity = a; clearTimeout(flashT); flashT = setTimeout(() => ($('flash').style.opacity = 0), 120); }
+
+// ---------------------------------------------------------------- menu & loop
+
+try { myName = localStorage.getItem('hypo-name') || ''; } catch { /* storage blocked */ }
+$('name').value = myName;
+
+async function refreshMenu() {
+  let counts = {};
+  try { counts = await (await fetch('/rooms')).json(); } catch { /* offline */ }
+  $('worlds').innerHTML = Object.values(WORLDS).map((w) => `
+    <button class="world" data-key="${w.key}">
+      <h2>${w.name}</h2><div class="k">curvature K = ${fmtK(w)} · {${w.p},${w.q}} tiling</div>
+      <p>${w.blurb}</p><div class="n">${counts[w.key] ? `${counts[w.key]} here` : '&nbsp;'}</div>
+    </button>`).join('');
+  for (const b of document.querySelectorAll('.world')) b.onclick = () => start(b.dataset.key);
+}
+
+function start(key) {
+  myName = $('name').value.trim().slice(0, 16) || 'anon';
+  try { localStorage.setItem('hypo-name', myName); } catch { /* storage blocked */ }
+  if (!me) { newPlayer(key); connect(); }
+  else if (me.w !== key) enterWorld(key);
+  resume();
+}
+const lock = () => { try { canvas.requestPointerLock?.()?.catch?.(() => {}); } catch { /* needs a gesture */ } };
+function resume() {
+  wantPlay = true;
+  $('menu').style.display = 'none';
+  playing = true;
+  lock();
+}
+$('resume').onclick = resume;
+canvas.addEventListener('click', () => { if (playing && document.pointerLockElement !== canvas) lock(); });
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === canvas) return;
+  if (wantPlay) { playing = false; wantPlay = false; firing = false; $('resume').style.display = 'inline-block'; $('menu').style.display = 'flex'; refreshMenu(); }
+});
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (me) { update(dt); render(); }
+  requestAnimationFrame(frame);
+}
+
+if (!gl || !main) $('menu-error').textContent = 'This game needs WebGL2.';
+else {
+  setVolume(settings.vol);
+  refreshMenu();
+  const auto = new URLSearchParams(location.search).get('world');
+  if (auto && WORLDS[auto]) start(auto);
+  requestAnimationFrame(frame);
+}
+
+// console debugging: hypo.me, hypo.view, …
+window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, drones, remotes, keys, net, enterWorld, getWorld, mul, pos };

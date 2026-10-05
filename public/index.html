@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hypo</title>
+<style>
+  :root { --ink: #fff4dc; --gold: #ffc23d; --dim: rgba(255, 244, 220, 0.6); --panel: rgba(20, 12, 30, 0.72); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #120a1c; color: var(--ink);
+    font: 15px/1.4 ui-monospace, 'JetBrains Mono', 'Fira Code', monospace; }
+  canvas#gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .hud { position: fixed; pointer-events: none; text-shadow: 0 1px 3px #000a; }
+  #world-label { top: 14px; left: 16px; font-size: 13px; color: var(--dim); }
+  #world-label b { color: var(--gold); font-size: 16px; }
+  #stats { bottom: 18px; left: 16px; width: 260px; }
+  #hpbar { height: 10px; background: #0008; border-radius: 5px; overflow: hidden; margin-top: 4px; }
+  #hpfill { height: 100%; width: 100%; background: linear-gradient(90deg, #ff5c5c, #ffc23d); transition: width 0.15s; }
+  #crosshair { left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; }
+  #crosshair::before, #crosshair::after { content: ''; position: absolute; background: var(--ink); opacity: 0.85; }
+  #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
+  #crosshair::after { top: 8px; left: 0; height: 2px; width: 18px; }
+  #minimap { top: 12px; right: 12px; width: 190px; height: 190px; }
+  #feed { top: 214px; right: 16px; text-align: right; font-size: 13px; }
+  #feed div { margin-bottom: 3px; animation: fade 6s forwards; }
+  @keyframes fade { 0%, 80% { opacity: 1 } 100% { opacity: 0 } }
+  #flash { inset: 0; background: radial-gradient(transparent 40%, #ff2a2a); opacity: 0; transition: opacity 0.3s; }
+  #status { bottom: 18px; right: 16px; font-size: 12px; color: var(--dim); }
+  #scores { left: 50%; top: 18%; transform: translateX(-50%); background: var(--panel); padding: 14px 20px; border-radius: 10px; display: none; min-width: 320px; }
+  #scores table { width: 100%; border-collapse: collapse; }
+  #scores td, #scores th { padding: 3px 10px; text-align: left; }
+  #scores th { color: var(--dim); font-weight: normal; border-bottom: 1px solid #fff3; }
+  .tag { position: fixed; transform: translate(-50%, -100%); font-size: 12px; pointer-events: none; white-space: nowrap; text-shadow: 0 1px 2px #000; }
+
+  #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px;
+    background: radial-gradient(circle at 50% 40%, #2a1640ee, #0b0612f4); overflow-y: auto; }
+  #menu .box { max-width: 860px; width: 100%; }
+  #menu h1 { font-size: 46px; margin: 0; letter-spacing: 0.08em; color: var(--gold); }
+  #menu .sub { color: var(--dim); margin: 2px 0 22px; }
+  #menu label { color: var(--dim); font-size: 13px; }
+  #name { background: #0006; border: 1px solid #fff3; color: var(--ink); font: inherit; padding: 8px 10px; border-radius: 6px; width: 220px; margin: 4px 0 20px; display: block; }
+  .worlds { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+  .world { background: #ffffff0d; border: 1px solid #fff2; border-radius: 10px; padding: 14px; cursor: pointer; text-align: left; color: inherit; font: inherit; transition: transform 0.1s, border-color 0.1s; }
+  .world:hover { transform: translateY(-2px); border-color: var(--gold); }
+  .world h2 { margin: 0 0 2px; font-size: 19px; color: var(--gold); }
+  .world .k { font-size: 12px; color: var(--dim); }
+  .world p { font-size: 13px; margin: 8px 0 0; color: #fff4dccc; }
+  .world .n { font-size: 12px; margin-top: 10px; color: #7dff6b; }
+  #keys { color: var(--dim); font-size: 12px; margin-top: 22px; line-height: 1.8; }
+  #keys kbd { border: 1px solid #fff4; border-radius: 4px; padding: 0 5px; color: var(--ink); }
+  #resume { display: none; margin-bottom: 14px; background: var(--gold); color: #1a0f20; border: 0; font: inherit; font-weight: bold; padding: 9px 18px; border-radius: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="hud" id="world-label"></div>
+<div class="hud" id="crosshair"></div>
+<canvas class="hud" id="minimap" width="380" height="380"></canvas>
+<div class="hud" id="feed"></div>
+<div class="hud" id="stats"><span id="score"></span><div id="hpbar"><div id="hpfill"></div></div></div>
+<div class="hud" id="status">offline</div>
+<div class="hud" id="scores"></div>
+<div class="hud" id="flash"></div>
+<div id="tags"></div>
+
+<div id="menu">
+  <div class="box">
+    <h1>HYPO</h1>
+    <div class="sub">a multiplayer shooter in non-euclidean space</div>
+    <button id="resume">▶ Resume</button>
+    <label for="name">your name</label>
+    <input id="name" maxlength="16" placeholder="anon">
+    <div class="worlds" id="worlds"></div>
+    <div id="keys">
+      <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump &nbsp;
+      <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>Esc</kbd> this menu<br>
+      Each geometry is its own room — share this page's URL with friends on your network to play together.
+    </div>
+    <div id="menu-error" style="color:#ff6b6b"></div>
+  </div>
+</div>
+
+<script type="module" src="game.js"></script>
+</body>
+</html>

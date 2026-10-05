@@ -1,0 +1,12 @@
+{
+  "name": "hypo",
+  "version": "0.1.0",
+  "description": "Multiplayer shooter in hyperbolic, euclidean and spherical space",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.22.0"
+  }
+}

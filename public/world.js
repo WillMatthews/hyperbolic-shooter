@@ -1,0 +1,117 @@
+// A world's static content: geometry, tiling, layout and GPU meshes.
+// One WorldView per geometry, built lazily and cached (portals need several).
+
+import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul } from './geom.js';
+import { layout, PLAYER } from './shared.js';
+import { Builder, draw } from './render.js';
+
+const WHITE = [1, 1, 1];
+
+export class WorldView {
+  constructor(key) {
+    this.key = key;
+    this.W = WORLDS[key];
+    this.sp = new Space(this.W.K);
+    this.T = buildTiling(this.W);
+    this.L = layout(this.W, this.T);
+    const sc = this.W.scale;
+    // gameplay dimensions in this world's curvature units
+    this.dim = Object.fromEntries(Object.entries(PLAYER).map(([k, v]) => [k, k === 'maxHp' ? v : v * sc]));
+    this.meshes = this.buildMeshes();
+  }
+
+  buildMeshes() {
+    const { sp, T, W } = this, sc = W.scale, p = T.p;
+    const tile = new Builder(sp);
+    const sub = W.K > 0 ? 12 : p > 6 ? 8 : 6;
+    for (let k = 0; k < p; k++) tile.geoTri(ORIGIN, T.localVerts[(k + p - 1) % p], T.localVerts[k], WHITE, sub);
+
+    // boundary walls, one mesh per set of open edges
+    const walls = new Map();
+    for (const t of T.tiles) {
+      const mask = t.nb.reduce((m, j, k) => (j < 0 ? m | (1 << k) : m), 0);
+      t.wallMask = mask;
+      if (!mask || walls.has(mask)) continue;
+      const b = new Builder(sp), nt = 8, ny = 3, H = WALL_H * sc;
+      for (let k = 0; k < p; k++) {
+        if (!(mask & (1 << k))) continue;
+        const Va = T.localVerts[(k + p - 1) % p], Vb = T.localVerts[k];
+        const pt = (i, j) => sp.lift(sp.norm(Va.map((x, r) => x + (Vb[r] - x) * (i / nt))), (H * j) / ny);
+        for (let i = 0; i < nt; i++)
+          for (let j = 0; j < ny; j++) {
+            const col = j === ny - 1 ? [0.55, 0.5, 0.6] : [0.82, 0.78, 0.86].map((x) => x * (0.9 + 0.1 * ((i + j) % 2)));
+            for (const [a, c] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j], [i + 1, j + 1], [i, j + 1]]) b.push(pt(a, c), col, 1);
+          }
+      }
+      walls.set(mask, b.mesh());
+    }
+
+    const pillar = new Builder(sp, sc);
+    pillar.box(-0.035, 0.035, 0, 0.45, -0.035, 0.035, [0.95, 0.92, 0.85], 3);
+    pillar.box(-0.06, 0.06, 0.45, 0.5, -0.06, 0.06, [1, 0.8, 0.35]);
+
+    const tower = new Builder(sp, sc);
+    tower.box(-0.09, 0.09, 0, 1.7, -0.09, 0.09, [0.92, 0.9, 0.95], 8);
+    tower.box(-0.16, 0.16, 1.7, 1.86, -0.16, 0.16, [1, 0.75, 0.3], 2);
+
+    const avatar = new Builder(sp, sc);
+    avatar.box(-0.07, 0.07, 0, 0.2, -0.05, 0.05, WHITE, 2);
+    avatar.box(-0.055, 0.055, 0.21, 0.31, -0.055, 0.055, WHITE);
+    avatar.box(-0.045, 0.045, 0.24, 0.28, -0.062, -0.05, [0.08, 0.08, 0.1]);
+    avatar.box(0.06, 0.09, 0.13, 0.16, -0.22, -0.02, [0.25, 0.25, 0.28]);
+
+    const drone = new Builder(sp, sc);
+    const ax = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].map((v) => v.map((x) => x * 0.08));
+    for (const sx of [0, 1]) for (const sy of [2, 3]) for (const sz of [4, 5]) {
+      const a = ax[sx], b = ax[sy], c = ax[sz];
+      const tip = [0, 1, 2].map((k) => (a[k] + b[k] + c[k]) * 1.25);
+      drone.flatTri(a, b, c, [0.9, 0.15, 0.3], [0, 0, 0]);
+      drone.flatTri(a, b, tip, [1, 0.35, 0.5], [0, 0, 0]);
+      drone.flatTri(b, c, tip, [1, 0.35, 0.5], [0, 0, 0]);
+      drone.flatTri(c, a, tip, [1, 0.35, 0.5], [0, 0, 0]);
+    }
+
+    const bullet = new Builder(sp, sc);
+    bullet.box(-0.018, 0.018, -0.018, 0.018, -0.04, 0.04, WHITE, 1, { unlit: true });
+
+    // world-space samples of every tile edge, for the minimap
+    for (const t of T.tiles) {
+      t.edges = [];
+      for (let k = 0; k < p; k++) {
+        const Va = T.localVerts[(k + p - 1) % p], Vb = T.localVerts[k], seg = [];
+        for (let i = 0; i <= 6; i++) seg.push(sp.apply(t.M, sp.norm(Va.map((x, r) => x + (Vb[r] - x) * (i / 6)))));
+        t.edges.push(seg);
+      }
+    }
+
+    return {
+      tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
+      avatar: avatar.mesh(), drone: drone.mesh(), bullet: bullet.mesh(),
+      towers: T.tiles.filter((t) => t.tower).map((t) => t.M),
+    };
+  }
+
+  // tiles, walls, pillars, towers (call after beginPass)
+  drawStatic() {
+    const { T, W, meshes } = this;
+    const cull = W.K <= 0 ? 1 : 0;
+    for (const t of T.tiles) {
+      draw(meshes.tile, t.M, W.palette[t.color], { lines: 1, cull: cull && T.r });
+      if (t.wallMask) draw(meshes.walls.get(t.wallMask), t.M, WHITE, { cull: cull && T.r });
+    }
+    for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull });
+    for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2 });
+  }
+
+  randomSpawn() {
+    const s = this.L.spawns;
+    const t = s[Math.floor(Math.random() * s.length)];
+    return this.sp.planeFix(mul(t.M, this.sp.rot(0, 2, Math.random() * 2 * Math.PI)));
+  }
+}
+
+const cache = new Map();
+export function getWorld(key) {
+  if (!cache.has(key)) cache.set(key, new WorldView(key));
+  return cache.get(key);
+}
