@@ -1,10 +1,10 @@
 import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
-import { ARSENAL } from './shared.js';
+import { ARSENAL, ITEMS, newKit, useful } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { clearFx } from './fx.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
-import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil } from './weapons.js';
+import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil, onInventory, itemGun } from './weapons.js';
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
@@ -27,7 +27,7 @@ let myId = 0, myColor = '#ffcc33', myName = 'anon';
 const remotes = new Map();                  // id → remote player (human or bot)
 let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let sparks = [];                            // {w, B, age, life, v, rgb}
-let pickups = {};                           // world key → [available, …]
+let pickups = {};                           // world key → [available, …] per layout item site
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
 const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1 };
@@ -50,7 +50,7 @@ function enterWorld(key, M) {
 }
 
 function newPlayer(key) {
-  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'mg', dead: false, deadT: 0 };
+  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'mg', dead: false, deadT: 0, ...newKit() };
   bullets = []; sparks = []; clearFx();
   enterWorld(key);
 }
@@ -145,7 +145,7 @@ function onMsg(msg) {
       for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
       const had = pickups[me.w];
       pickups = msg.k || {};
-      had?.forEach((up, i) => up && pickups[me.w]?.[i] === false && hear('pickup', me.w, pos(view.L.pickups[i].M), 0.7));
+      had?.forEach((up, i) => up && pickups[me.w]?.[i] === false && hear(itemSound(view.L.pickups[i].kind), me.w, pos(view.L.pickups[i].M), 0.7));
       break;
     }
     case 'shot': {
@@ -192,12 +192,21 @@ function onMsg(msg) {
     case 'leave':
       remotes.delete(msg.id);
       break;
-    case 'picked':
-      me.hp = msg.hp;
+    case 'picked': {
       if (pickups[msg.w]) pickups[msg.w][msg.id] = false;
-      flash(0.7, '#5cff8a');
-      sfx('pickup');
+      const it = ITEMS[msg.kind];
+      flash(0.5, it?.type === 'armor' ? (msg.kind === 'ra' ? '#ff4a3a' : '#ffd23a') : msg.kind === 'mh' ? '#4a8cff' : it?.type === 'health' ? '#5cff8a' : '#fff2c0');
+      sfx(itemSound(msg.kind));
       break;
+    }
+    case 'inv': {
+      // my inventory, from the server: on pickups, armour damage, respawn, rejected shots
+      const had = me.has;
+      me.hp = msg.hp; me.armor = msg.armor; me.ammo = msg.ammo;
+      me.has = Object.fromEntries(msg.has.map((k) => [k, true]));
+      onInventory(had);
+      break;
+    }
   }
 }
 
@@ -261,6 +270,8 @@ function updateDeathCam(dt) {
   while (back > 0.1 * sc && solidAt(sp, view.T, sp.lift(pos(mul(F, sp.trans(2, back))), 0.05 * sc), sc)) back -= 0.1 * sc;
   D.back = back;
 }
+
+const itemSound = (kind) => (kind === 'mh' ? 'mega' : ITEMS[kind]?.type || 'health');
 
 // play a sound at world point p, if it is in the listener's world
 function hear(kind, w, p, vol = 1) {
@@ -342,7 +353,7 @@ function update(dt) {
   bullets = bullets.filter((b) => !b.dead && b.age < ARSENAL.rl.life);
 
   pickT -= dt;
-  const pk = me.hp < 100 && pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M) : -1;
+  const pk = pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M, (kind) => useful(me, kind)) : -1;
   if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.4; }
 
   for (const s of sparks) { s.B = mul(s.B, getWorld(s.w).sp.trans(2, -s.v * dt)); s.age += dt; }
@@ -375,7 +386,7 @@ function renderWorld(v, V, sign, clip = null) {
   for (const r of remotes.values())
     if (r.M && r.w === v.key && !r.dead) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
   if (sign < 0 && v === view && !clip && !me.dead) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
-  v.drawPickups(pickups[v.key], performance.now() / 1000);
+  v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   for (const s of sparks) if (s.w === v.key) draw(m.bullet, s.B, s.rgb, { glow: 1 });
   drawWeaponFx(v);
@@ -439,7 +450,7 @@ function drawMinimap() {
   mm.stroke();
   minimapPortals(mm, view, toS);
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
-  for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) dot(pos(s.M), '#5cff8a', 3.5);
+  for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) { const q = toS(pos(s.M)); if (q) hud.itemIcon(mm, q, s.kind); }
   for (const p of view.L.pads) dot(pos(p.M), '#ff9a30', 3);
   for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
   mm.restore();
