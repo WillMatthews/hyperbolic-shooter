@@ -14,7 +14,21 @@ export const WEAPONS = {
   rail: { slot: 4, name: 'Geodesic Lance', cooldown: 1.6, dmg: 85, hitscan: true, range: 14 },
 };
 export const WEAPON_ORDER = ['rifle', 'scatter', 'rocket', 'rail'];
-export const MAX_DMG = Object.fromEntries(Object.entries(WEAPONS).map(([k, w]) => [k, w.dmg]));
+
+// The Quake-style arsenal that replaces WEAPONS (being migrated; ticket 7 moves
+// the client over, ticket 8 the bots and server validation). Q3-like numbers,
+// with 1 player unit ≈ 165 Quake units. Hitscan weapons trace the view
+// geodesic; ranges/speeds are player units (× world.scale in curvature units).
+//   dmg: per hit (per pellet for sg, per 50 ms tick for lg, centre of blast for rl)
+export const ARSENAL = {
+  mg: { slot: 1, name: 'Machinegun', hitscan: true, cooldown: 0.1, dmg: 7, pellets: 1, spread: 0.03, range: 30 },
+  sg: { slot: 2, name: 'Shotgun', hitscan: true, cooldown: 1.0, dmg: 10, pellets: 11, spread: 0.1, range: 30 },
+  rl: { slot: 3, name: 'Rocket Launcher', cooldown: 0.8, dmg: 100, speed: 5.5, life: 6, splash: 0.75, knock: 2.2 },
+  lg: { slot: 4, name: 'Lightning Gun', hitscan: true, cooldown: 0.05, dmg: 8, pellets: 1, spread: 0, range: 4.6, beam: true },
+  rg: { slot: 5, name: 'Railgun', hitscan: true, cooldown: 1.5, dmg: 100, pellets: 1, spread: 0, range: 30 },
+};
+export const ARSENAL_ORDER = ['mg', 'sg', 'rl', 'lg', 'rg'];
+export const MAX_DMG = Object.fromEntries([...Object.entries(WEAPONS), ...Object.entries(ARSENAL)].map(([k, w]) => [k, w.dmg]));
 
 // Portal ring: each world links to the next and the previous one.
 export const RING = ['E', 'H', 'H4', 'S1', 'S'];
