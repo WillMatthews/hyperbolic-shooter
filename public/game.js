@@ -1,6 +1,7 @@
-import { WORLDS, ORIGIN, walkable, solidAt, mul, pos, fmtK } from './geom.js';
-import { WEAPONS } from './shared.js';
+import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
+import { ARSENAL } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
+import { clearFx } from './fx.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
 import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil } from './weapons.js';
@@ -29,7 +30,7 @@ let sparks = [];                            // {w, B, age, life, v, rgb}
 let pickups = {};                           // world key → [available, …]
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
-const settings = { sens: 1, fov: 100, vol: 0.8 };
+const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
 let protT = 0;                              // spawn protection left
@@ -49,8 +50,8 @@ function enterWorld(key, M) {
 }
 
 function newPlayer(key) {
-  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'rifle', dead: false, deadT: 0 };
-  bullets = []; sparks = [];
+  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'mg', dead: false, deadT: 0 };
+  bullets = []; sparks = []; clearFx();
   enterWorld(key);
 }
 
@@ -80,17 +81,24 @@ function die(msg) {
 function takeHit(msg, from, amount = 0.6) {
   if (me.dead || protT > 0) return false;
   net(msg);
-  flash(amount);
-  sfx('hurt');
-  const r = remotes.get(msg.by);
-  const src = msg.wep !== 'rocket' && r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : from;
-  if (src) hud.hurtFrom(me.w, src);
+  hurt(msg.by, msg.wep, amount, from);
   return true;
 }
-function hitMark(kill = false) {
-  hud.hitMarker(kill);
-  if (!kill) { localHitT = performance.now(); sfx('hit'); }
-  return true;
+// pain feedback: red flash, grunt, and an arc pointing at the source
+function hurt(by, wep, amount, from) {
+  flash(amount);
+  sfx('hurt');
+  const r = remotes.get(by);
+  const src = wep !== 'rl' && r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : from;
+  if (src) hud.hurtFrom(me.w, src);
+}
+// My shot hit player `id` for dmg at world point p (in my world): marker, beep
+// pitched by damage, floating number. The server's 'hc' for it is then skipped.
+function confirmHit(id, dmg, p) {
+  hud.hitMarker(false);
+  localHitT = performance.now();
+  sfx('hit', 1, 0, dmg);
+  if (settings.dmgnums && p) hud.damageNumber(id, me.w, p, dmg);
 }
 
 // ---------------------------------------------------------------- networking
@@ -142,14 +150,13 @@ function onMsg(msg) {
     }
     case 'shot': {
       const r = remotes.get(msg.id);
-      const wep = msg.wep === 'rl' ? 'rocket' : msg.wep; // bot rockets (until the client has the arsenal)
       msg.frames.forEach((b, i) =>
-        bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep, rgb: r ? r.rgb : WHITE }));
-      if (msg.frames.length) hear(WEAPONS[msg.wep] ? msg.wep : 'shot', msg.w, pos(msg.frames[0]), 0.8);
+        bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep: msg.wep, rgb: r ? r.rgb : WHITE }));
+      if (msg.frames.length) hear(msg.wep === 'rl' ? 'rl' : 'shot', msg.w, pos(msg.frames[0]), 0.8);
       break;
     }
     case 'boom':
-    case 'rail':
+    case 'fire':
       onWeaponMsg(msg);
       break;
     case 'gone':
@@ -171,11 +178,14 @@ function onMsg(msg) {
       if (src) hud.hurtFrom(me.w, src);
       break;
     }
-    case 'hc':
-      // the server confirms a hit; local npc hits already showed one
-      if (msg.kill || performance.now() - localHitT > 250) hitMark(!!msg.kill);
-      if (msg.kill) sfx('hit', 1.2);
+    case 'hc': {
+      // the server confirms a hit; my own hitscan/splash-on-bot hits already showed one
+      const r = remotes.get(msg.id);
+      if (msg.kill) { hud.hitMarker(true); sfx('kill'); }
+      else if (performance.now() - localHitT > 250)
+        confirmHit(msg.id, msg.dmg, r?.M && r.w === me.w ? centerOf(view, r.M, r.y) : null);
       break;
+    }
     case 'feed':
       hud.addFeed(msg);
       break;
@@ -323,33 +333,13 @@ function update(dt) {
   const rt = clock.renderTime();
   for (const r of remotes.values()) interpolate(r, rt);
 
-  const myC = centerOf(view, me.M, me.y);
+  // projectiles: rockets only now (anyone's, bots' included); hitscan has no bullets
   for (const b of bullets) {
-    const v = getWorld(b.w), bsp = v.sp, sc = v.W.scale, wep = WEAPONS[b.wep] || WEAPONS.rifle, b0 = pos(b.B);
-    if (wep.splash) { stepRocket(b, dt); if (!b.dead) bulletHop(b, b0); continue; }
-    b.B = bsp.renorm(mul(b.B, bsp.trans(2, -wep.speed * sc * dt)));
-    b.age += dt;
-    if (bulletHop(b, b0)) continue;
-    const bp = pos(b.B);
-    if (solidAt(bsp, v.T, bp, sc)) {
-      b.dead = true;
-      sparks.push({ w: b.w, B: b.B, age: 0, life: 0.15, v: 0, rgb: b.rgb });
-      continue;
-    }
-    if (b.owner === myId) {
-      for (const [id, r] of remotes)
-          if (r.bot && !r.dead && r.M && r.w === b.w && bsp.dist(bp, centerOf(v, r.M, r.y)) < v.dim.hitR) {
-            net({ t: 'npc', kind: 'bot', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
-            b.dead = true;
-            hitMark();
-            break;
-          }
-    }
-    if (!b.dead && b.w === me.w && (b.owner !== myId || b.age > 0.4) && sp.dist(bp, myC) < d.hitR &&
-        takeHit({ t: 'hit', by: b.owner, wep: b.wep, dmg: wep.dmg, bid: b.bid }, pos(mul(b.B, bsp.trans(2, 0.4 * sc)))))
-      b.dead = true;
+    const b0 = pos(b.B);
+    stepRocket(b, dt);
+    if (!b.dead) bulletHop(b, b0);
   }
-  bullets = bullets.filter((b) => !b.dead && b.age < (WEAPONS[b.wep] || WEAPONS.rifle).life);
+  bullets = bullets.filter((b) => !b.dead && b.age < ARSENAL.rl.life);
 
   pickT -= dt;
   const pk = me.hp < 100 && pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M) : -1;
@@ -486,9 +476,10 @@ function drawHUD(C) {
   hud.drawStats(me, myName);
   hud.speedo(speedQu(view, me));
   hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead);
+  const sp = view.sp, sc = view.W.scale;
+  hud.drawDamageNumbers(hudDt, me.w, (p) => toScreen(sp.apply(V, p)));
   hudDt = 0;
 
-  const sp = view.sp, sc = view.W.scale;
   tagC = C;
   for (const [id, r] of remotes) {
     if (!r.M || r.w !== me.w || r.dead) continue;
@@ -547,7 +538,7 @@ else {
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
-    remotes, net, camera, centerOf, flash, explode, takeHit, hitMark,
+    remotes, net, camera, centerOf, flash, explode, takeHit, confirmHit,
     knock: (from, strength) => applyKnock(view, me, from, strength),
     serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(),
   });

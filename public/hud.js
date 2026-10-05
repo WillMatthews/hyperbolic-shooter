@@ -1,15 +1,15 @@
 // HUD: crosshair, hit markers, damage-direction arcs (one 2D overlay canvas),
-// HP/score readout, kill feed, scoreboard, death screen, spawn shield, and
+// floating damage numbers, HP/score readout, kill feed, scoreboard, death screen, spawn shield, and
 // the line-of-sight test that hides floating labels behind scenery.
 
 import { WORLDS, solidAt, pos, fmtK } from './geom.js';
-import { WEAPONS } from './shared.js';
+import { ARSENAL } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 const fx = $('hudfx'), ctx = fx.getContext('2d');
 
-export const wepName = (k) => WEAPONS[k]?.name || String(k || '');
+export const wepName = (k) => ARSENAL[k]?.name || String(k || '');
 
 // ---------------------------------------------------------------- overlay
 
@@ -83,6 +83,44 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
       }
       ctx.stroke();
     }
+  }
+}
+
+// ---------------------------------------------------------------- damage numbers
+
+// Floating numbers at the hit point, drifting up and fading. Hits on the same
+// victim in quick succession (machinegun, lightning) add into one number.
+const NUM_LIFE = 0.9;
+let nums = []; // {key, w, p, dmg, age, el}
+const numCol = (d) => (d >= 90 ? '#ff4040' : d >= 45 ? '#ff9a3a' : d >= 20 ? '#ffe14d' : '#ffffff');
+export function damageNumber(key, w, p, dmg) {
+  const n = nums.find((x) => x.key === key && x.w === w && x.age < 0.35);
+  if (n) { n.dmg += dmg; n.p = p; n.age = 0; return; }
+  const el = document.createElement('div');
+  el.style.cssText = 'position:fixed;transform:translate(-50%,-50%);font:800 17px system-ui,sans-serif;pointer-events:none;text-shadow:0 1px 3px #000,0 0 2px #000;z-index:5';
+  document.body.append(el);
+  nums.push({ key, w, p, dmg, age: 0, el });
+  if (nums.length > 24) nums.shift().el.remove();
+}
+// project(p) → screen [x, y] in CSS px, or null if behind the camera
+export function drawDamageNumbers(dt, w, project) {
+  nums = nums.filter((n) => {
+    n.age += dt;
+    if (n.age < NUM_LIFE) return true;
+    n.el.remove();
+    return false;
+  });
+  for (const n of nums) {
+    const s = n.w === w && project(n.p);
+    n.el.style.display = s ? 'block' : 'none';
+    if (!s) continue;
+    const f = n.age / NUM_LIFE;
+    n.el.style.left = `${s[0]}px`;
+    n.el.style.top = `${s[1] - 18 - 46 * f}px`;
+    n.el.style.opacity = Math.min(1, 2.2 * (1 - f));
+    n.el.style.color = numCol(n.dmg);
+    n.el.style.scale = 1 + 0.35 * Math.max(0, 1 - n.age * 8) + Math.min(0.5, n.dmg / 200);
+    n.el.textContent = Math.round(n.dmg);
   }
 }
 

@@ -79,34 +79,46 @@ function tone(out, t, dur, gain, type, f0, f1 = f0, attack) {
   o.stop(t + dur + 0.02);
 }
 
+// Weapon voices are short and punchy: a transient click (high noise), a body
+// (filtered noise sweep) and a pitched thump, Quake-style.
 const SOUNDS = {
-  rifle(o, t) {
-    noise(o, t, 0.09, 0.55, 'bandpass', 3200, 900, 0.9);
-    noise(o, t, 0.025, 0.35, 'highpass', 5000);
-    tone(o, t, 0.08, 0.22, 'square', 520, 140);
+  mg(o, t) {
+    noise(o, t, 0.022, 0.6, 'highpass', 5200);
+    noise(o, t, 0.075, 0.6, 'bandpass', 2600, 700, 1.1);
+    tone(o, t, 0.05, 0.3, 'square', 260, 95);
+    tone(o, t, 0.08, 0.45, 'sine', 120, 48);
   },
-  scatter(o, t) {
-    noise(o, t, 0.32, 0.9, 'lowpass', 4200, 300, 0.7);
-    noise(o, t, 0.03, 0.5, 'highpass', 3500);
-    tone(o, t, 0.2, 0.35, 'sawtooth', 150, 45);
-    tone(o, t, 0.25, 0.5, 'sine', 80, 34);
+  sg(o, t) {
+    noise(o, t, 0.035, 0.7, 'highpass', 3800);
+    noise(o, t, 0.38, 1.0, 'lowpass', 5200, 260, 0.7);
+    tone(o, t, 0.2, 0.4, 'sawtooth', 160, 42);
+    tone(o, t, 0.3, 0.7, 'sine', 85, 30, 0.003);
+    // pump: two clicks
+    for (const d of [0.42, 0.56]) { noise(o, t + d, 0.03, 0.22, 'bandpass', 2400, 1800, 3); tone(o, t + d, 0.03, 0.08, 'square', 700, 400); }
   },
-  rocket(o, t) {
-    noise(o, t, 0.5, 0.5, 'bandpass', 500, 2200, 2, 0.04);
-    tone(o, t, 0.35, 0.3, 'triangle', 90, 260);
-    tone(o, t, 0.15, 0.4, 'sine', 70, 40);
+  rl(o, t) {
+    noise(o, t, 0.03, 0.45, 'highpass', 3000);
+    noise(o, t, 0.55, 0.55, 'bandpass', 420, 2400, 2, 0.03);
+    tone(o, t, 0.35, 0.3, 'triangle', 85, 240);
+    tone(o, t, 0.18, 0.55, 'sine', 75, 38);
   },
-  rail(o, t) {
-    // zap: falling sawtooth + square through a resonant lowpass sweep, plus a high hiss
+  // one crackle of somebody else's lightning gun (relayed every 50 ms, so they run together)
+  lgzap(o, t) {
+    noise(o, t, 0.07, 0.4, 'bandpass', 1800 + Math.random() * 2500, 900, 4);
+    tone(o, t, 0.06, 0.14, 'sawtooth', 110 + Math.random() * 30, 90);
+  },
+  rg(o, t) {
+    // zap: falling sawtooth + square through a resonant lowpass sweep, a high hiss and a low slam
     const f = actx.createBiquadFilter();
     f.type = 'lowpass'; f.Q.value = 9;
-    f.frequency.setValueAtTime(7000, t);
-    f.frequency.exponentialRampToValueAtTime(300, t + 0.45);
+    f.frequency.setValueAtTime(7500, t);
+    f.frequency.exponentialRampToValueAtTime(300, t + 0.5);
     f.connect(o);
-    tone(f, t, 0.45, 0.45, 'sawtooth', 3400, 70);
-    tone(f, t, 0.3, 0.25, 'square', 1700, 55);
-    noise(o, t, 0.14, 0.4, 'highpass', 6000, 2500);
-    tone(o, t, 0.5, 0.18, 'sine', 2600, 90);
+    tone(f, t, 0.5, 0.45, 'sawtooth', 3600, 70);
+    tone(f, t, 0.32, 0.25, 'square', 1800, 55);
+    noise(o, t, 0.16, 0.45, 'highpass', 6500, 2500);
+    tone(o, t, 0.25, 0.6, 'sine', 95, 35, 0.002);
+    tone(o, t + 0.02, 0.9, 0.08, 'sine', 1200, 1150, 0.05);  // ringing tail
   },
   boom(o, t) {
     noise(o, t, 0.04, 0.6, 'highpass', 2500);
@@ -119,7 +131,19 @@ const SOUNDS = {
     tone(o, t, 0.22, 0.5, 'sine', 230, 55);
     tone(o, t, 0.12, 0.12, 'triangle', 900, 1500);
   },
-  hit(o, t) { tone(o, t, 0.06, 0.16, 'sine', 1500, 1400); tone(o, t + 0.035, 0.07, 0.12, 'sine', 2100, 2000); },
+  // Q3 hit beep: pitch climbs with damage (low for a machinegun bullet, high for a rail)
+  hit(o, t, dmg = 10) {
+    const k = Math.min(1, Math.max(0, (dmg - 5) / 95)) ** 0.6, f = 520 + 1500 * k;
+    tone(o, t, 0.07, 0.22, 'sine', f, f * 0.97);
+    tone(o, t, 0.05, 0.06, 'square', f * 2, f * 1.9);
+  },
+  kill(o, t) {
+    tone(o, t, 0.09, 0.25, 'sine', 880, 870);
+    tone(o, t + 0.08, 0.3, 0.3, 'sine', 1320, 1310);
+    tone(o, t + 0.08, 0.25, 0.08, 'square', 660, 655);
+    noise(o, t, 0.05, 0.2, 'highpass', 6000);
+  },
+  impact(o, t) { noise(o, t, 0.05, 0.35, 'bandpass', 2400 + Math.random() * 1500, 1200, 2.5); },
   hurt(o, t) { tone(o, t, 0.22, 0.3, 'sawtooth', 220, 70); noise(o, t, 0.15, 0.4, 'lowpass', 800, 200); },
   die(o, t) { tone(o, t, 0.9, 0.35, 'sawtooth', 400, 40); noise(o, t, 0.9, 0.5, 'lowpass', 2000, 100); },
   swap(o, t) { tone(o, t, 0.06, 0.1, 'triangle', 300, 520); noise(o, t, 0.03, 0.12, 'highpass', 4000); },
@@ -132,10 +156,10 @@ const SOUNDS = {
   step(o, t) { noise(o, t, 0.06, 0.35, 'bandpass', 260 + Math.random() * 160, 140, 1.5, 0.004); },
   land(o, t) { tone(o, t, 0.18, 0.6, 'sine', 120, 42); noise(o, t, 0.14, 0.5, 'lowpass', 600, 120); },
 };
-SOUNDS.shot = SOUNDS.rifle;
+SOUNDS.shot = SOUNDS.mg; // bots' projectile
 
-// kind: a SOUNDS key; vol: 0..1; pan: -1 (left) .. 1 (right)
-export function sfx(kind, vol = 1, pan = 0) {
+// kind: a SOUNDS key; vol: 0..1; pan: -1 (left) .. 1 (right); arg: passed to the voice
+export function sfx(kind, vol = 1, pan = 0, arg) {
   try {
     const fn = SOUNDS[kind];
     if (!fn || !live() || vol < 0.003) return;
@@ -143,7 +167,47 @@ export function sfx(kind, vol = 1, pan = 0) {
     g.gain.value = Math.min(1.5, vol);
     p.pan.value = Math.max(-1, Math.min(1, pan));
     g.connect(p).connect(bus);
-    fn(g, t);
+    fn(g, t, arg);
+  } catch { /* audio is optional */ }
+}
+
+// ---------------------------------------------------------------- loops
+
+// Held sounds (the lightning gun's crackle): loop(kind, on) starts or stops it.
+const LOOPS = {
+  lg() {
+    const g = actx.createGain(), t = actx.currentTime;
+    const hum = actx.createOscillator(), hum2 = actx.createOscillator(), lp = actx.createBiquadFilter(), hg = actx.createGain();
+    hum.type = hum2.type = 'sawtooth'; hum.frequency.value = 98; hum2.frequency.value = 147.5;
+    lp.type = 'lowpass'; lp.frequency.value = 1400; hg.gain.value = 0.16;
+    hum.connect(lp); hum2.connect(lp); lp.connect(hg).connect(g);
+    // crackle: noise through a wandering bandpass, chopped by a fast square LFO
+    const n = actx.createBufferSource(), bp = actx.createBiquadFilter(), ng = actx.createGain(), chop = actx.createOscillator(), cg = actx.createGain(), wob = actx.createOscillator(), wg = actx.createGain();
+    n.buffer = noiseBuf; n.loop = true;
+    bp.type = 'bandpass'; bp.frequency.value = 2600; bp.Q.value = 2;
+    wob.frequency.value = 7.3; wg.gain.value = 1500; wob.connect(wg).connect(bp.frequency);
+    chop.type = 'square'; chop.frequency.value = 31; cg.gain.value = 0.22; ng.gain.value = 0.25;
+    chop.connect(cg).connect(ng.gain);
+    n.connect(bp).connect(ng).connect(g);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(1, t + 0.02);
+    g.connect(bus);
+    const srcs = [hum, hum2, n, chop, wob];
+    for (const s of srcs) s.start(t);
+    return { g, srcs };
+  },
+};
+const playing = {};
+export function loop(kind, on) {
+  try {
+    if (!!playing[kind] === on || !LOOPS[kind]) return;
+    if (on) { if (live()) playing[kind] = LOOPS[kind](); return; }
+    const { g, srcs } = playing[kind], t = actx.currentTime;
+    delete playing[kind];
+    g.gain.cancelScheduledValues(t);
+    g.gain.setValueAtTime(g.gain.value, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
+    for (const s of srcs) s.stop(t + 0.08);
   } catch { /* audio is optional */ }
 }
 

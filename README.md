@@ -17,20 +17,25 @@ Three rooms, one per geometry:
 
 ## Weapons
 
-`1`–`4`, the mouse wheel, or `Q` (last weapon). Every projectile flies along a true geodesic, so the guns behave differently in each world.
+`1`–`5`, the mouse wheel, or `Q` (last weapon); switching takes 0.2 s. Quake 3 numbers (`ARSENAL` in `public/shared.js`). Every shot travels along a true geodesic, so the guns behave differently in each world.
 
-| # | Weapon | What the geometry does to it |
-|---|---|---|
-| 1 | **Pulse Rifle** | fast single bolts; in spherical space they lap the universe and can hit you in the back |
-| 2 | **Geodesic Scatter** | 9 pellets in a cone. In hyperbolic space the cone opens exponentially (useless at range); in spherical space the pellets re-focus at the antipode and converge back on you about a second later |
-| 3 | **Horizon Rocket** | slow, splash damage falling off with geodesic distance. The splash is a true geodesic ball. Your own blast does half damage and kicks you upward (rocket jump). In spherical space a missed rocket comes home |
-| 4 | **Geodesic Lance** | hitscan beam along the view geodesic that pierces players; stopped by the floor and the arena walls. In spherical space it is cut just short of a full lap so it misses its owner |
+| # | Weapon | Damage | What it does |
+|---|---|---|---|
+| 1 | **Machinegun** | 7 per bullet, 10/s | hitscan with a little spread; tracers, sparks and impact flashes |
+| 2 | **Shotgun** | 11 pellets × 10 | hitscan cone. In hyperbolic space the cone opens exponentially; in spherical space it re-focuses at the antipode |
+| 3 | **Rocket Launcher** | 100 at the centre | fast projectile with a smoke trail; splash falls off linearly from the body's surface over 0.75 units, with knockback on everyone in it, you included (rocket jumps; your own blast does half damage) |
+| 4 | **Lightning Gun** | 8 per 50 ms tick | continuous short-range beam (4.6 units) while held, drawn as a jittering bolt along the geodesic |
+| 5 | **Railgun** | 100 | hitscan that pierces players; a white core and a spiral of the shooter's colour linger for 0.6 s |
 
-Rockets are detonated by their shooter (`boom`), and each client computes its own splash. Lance shots are broadcast as a ray frame (`rail`), and each victim measures its distance to the ray. The server clamps every reported hit to the weapon's damage and dedupes by bullet id; splash and lance use one id per victim.
+Hitscan rays stop at the floor (K ≤ 0), walls, towers and pillars (sampled with `solidAt`, then bisected); in spherical space the floor isn't solid and a ray is cut just short of a full lap so it can't hit its owner. In hyperbolic space rays end at the fog.
+
+**Trust model: hitscan favours the shooter.** The shooter's client traces each pellet from the eye against the scenery and against every player as it sees them (body sphere plus head sphere), and sends one `{t:'fire', w, wep, frames, lens, hits:[{id, dmg}]}` naming who it hit. The server checks the claims (lag compensation, below), applies the damage, sends the shooter `hc` with the damage (one per victim per volley, so a shotgun blast is one confirmation) and the victim `hurt`, and relays the rays to everyone else as `{t:'fire', id, w, wep, frames, lens}` for visuals (bots' hitscan uses the same relay). Rockets are still detonated by their shooter (`boom`), and each client computes its own splash and knockback (victim-side `hit`); the shooter reports splash on bots (`npc`).
+
+**Feedback**: a hit beep whose pitch rises with damage (played at once for your own hitscan, the server's `hc` is then skipped), a distinct kill sound, floating damage numbers that merge for rapid hits (toggle in settings), muzzle flashes, a view kick per weapon (the crosshair never moves), and the effects in `public/fx.js`: camera-facing soft ribbons and billboards built in camera space each pass, with additive glow plus a translucent copy so they read against bright scenery.
 
 ## Controls
 
-`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`4` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
+`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`5` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
 
 The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, default 100°, master volume), saved in your browser, and each world card shows who is playing there right now.
 
@@ -58,7 +63,7 @@ The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, 
 ## How it works
 
 - `public/geom.js` — shared math (client + server). Points are 4-vectors, isometries 4×4 matrices: hyperboloid model (K=−1), homogeneous coords (K=0), unit 3-sphere (K=+1). Builds the floor tiling by BFS over edge half-turns.
-- `public/weapons.js` — weapon switching, firing, rockets/splash, the lance, the first-person view models (walk bob, mouse sway) and the weapon bar.
+- `public/weapons.js` — the arsenal: switching, hitscan tracing, rockets/splash, the first-person view models (walk bob, mouse sway) and the weapon bar. `public/fx.js` — transient weapon effects (tracers, rails, lightning, sparks, smoke, flashes).
 - `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings.
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
 - `bots.js` — server-side bots (see below). `pickups.js` — health-pickup availability.
@@ -72,7 +77,7 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 - **Rates**: the server ticks and snapshots at 30 Hz; each snapshot carries the server time `ts` (ms). Clients send their state every frame up to 60 Hz when it changed, and at 10 Hz regardless. Matrix entries go over the wire at ~6 significant digits (`lean`) and are re-orthonormalised on arrival.
 - **Clock**: the client pings (`{t:'ping', c}` → `{t:'pong', c, ts}`) in a burst at start, then every 2 s. The offset comes from the fastest of the last 12 round trips (least queueing), eased in so time never jumps. `serverNow()` and `renderTime()` are on `window.hypo`.
 - **Interpolation**: remotes are drawn at `renderTime()` = `serverNow()` minus a delay of at least 100 ms, raised automatically by the snapshot stream's measured lateness and jitter. Each remote keeps a 1 s buffer, and the two snapshots either side of the render time are blended **geodesically**: D = A⁻¹B splits into a translation `transl(log(pos D))` and a turn about the vertical, and both are scaled by t, so a player walks the true geodesic at constant speed in every geometry. Portal hops, respawns (dead→alive) and jumps over 1.2 units snap instead of blending; on starvation it extrapolates at most 100 ms, then holds.
-- **Lag compensation**: the server records every player's (ts, frame, height, world, dead) each tick for 1 s, the same samples the snapshots carry. Hitscan arrives as `{t:'fire', w, wep, frames, lens, hits:[{id, dmg}], rt}` where `rt` is the shooter's render time (the client's `net()` stamps it). `onFire` rewinds each claimed victim to `rt` with the same interpolation the client used and accepts the hit if the victim's centre is within 0.35 player units of one of the rays (perpendicular distance from the ray frame: sinh⁻¹ / plain / sin⁻¹, with the foot inside the ray). Rejected: rewinds over 250 ms, dead or absent victims or ones in another world or in spawn protection, damage over the weapon's per-hit `dmg`, more hits than pellets (except the piercing rail), and fire faster than the cooldown (a token bucket with ¼ s of slack). The shot is relayed to everyone else as `{t:'fire', id, w, wep, frames, lens}`, and a victim of server-resolved damage gets `{t:'hurt', by, wep, dmg, w, p}` for the damage arc.
+- **Lag compensation**: the server records every player's (ts, frame, height, world, dead) each tick for 1 s, the same samples the snapshots carry. Hitscan arrives as `{t:'fire', w, wep, frames, lens, hits:[{id, dmg}], rt}` where `rt` is the shooter's render time (the client's `net()` stamps it). `onFire` rewinds each claimed victim to `rt` with the same interpolation the client used and accepts the hit if the victim's centre is within 0.35 player units of one of the rays (perpendicular distance from the ray frame: sinh⁻¹ / plain / sin⁻¹, with the foot inside the ray). Rejected: rewinds over 250 ms, dead or absent victims or ones in another world or in spawn protection, damage over the weapon's per-hit `dmg`, more hits than pellets (except the piercing rail), and fire faster than the cooldown (a token bucket with ¼ s of slack). Several hits on one victim in a volley are summed into one `hurt` and one `hc`; a fragged client that still reports itself alive is treated as dead for 0.5 s so it cannot be fragged twice. The shot is relayed to everyone else as `{t:'fire', id, w, wep, frames, lens}`, and a victim of server-resolved damage gets `{t:'hurt', by, wep, dmg, w, p}` for the damage arc.
 - **Robustness**: messages over 16 KB close the socket; each client gets 150 messages/s (burst 300) and the rest are dropped; handlers never throw out of the socket; the WebSocket ping heartbeat still drops dead connections. `HYPO_NET_STATS=1` logs fire/accept/reject/flood counts every 5 s.
 
 ## Bots and pickups
@@ -89,7 +94,7 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 
 ## Audio
 
-Everything is synthesised in `public/audio.js` (no asset files): filtered noise bursts plus a pitched body per weapon, a low boom with a sub thump for rockets, a resonant zap for the lance, soft UI blips. All sounds go through a master gain (`setVolume`) and a compressor, with a short feedback-delay room. The AudioContext is only created on the first click or key press.
+Everything is synthesised in `public/audio.js` (no asset files): filtered noise bursts plus a pitched body per weapon, a low boom with a sub thump for rockets, a resonant zap for the railgun, a looping crackle while the lightning gun is held, Q3-style hit beeps pitched by damage and a kill chime, soft UI blips. All sounds go through a master gain (`setVolume`) and a compressor, with a short feedback-delay room. The AudioContext is only created on the first click or key press.
 
 - **Spatial**: world-positioned sounds (shots, explosions, pickups taken by others, portal whooshes) pan by their camera-space direction and fade with geodesic distance. The falloff follows the area of the wavefront sphere: intensity ∝ 1/sinh²d in hyperbolic space (exponential; distant fights go quiet fast), 1/d² in euclidean, 1/sin²d in spherical, where a sound gets *louder* again near its antipode because it refocuses there, like light. Clamped to 1 near the source, with a 0.03 floor.
 - **Ambience**: a per-world bed of detuned oscillators and filtered noise (eerie in H/H4, airy in E, warm in S/S1), crossfaded over 1.5 s on every world change.
