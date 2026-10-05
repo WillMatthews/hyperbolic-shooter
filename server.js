@@ -59,9 +59,13 @@ function claimBullet(bid) {
 
 // ---------------------------------------------------------------- combat
 
+// a kill-feed line with both names in their colours
+const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kill: { a: a && { name: a.name, color: a.color }, v: { name: v.name, color: v.color }, wep } });
+
 function damage(victim, dmg, attacker, wep) {
   if (dmg <= 0 || victim.hp <= 0 || victim.dead) return;
   victim.hp -= dmg;
+  if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', kill: victim.hp <= 0 });
   if (victim.hp > 0) return;
   victim.deaths++;
   victim.hp = PLAYER.maxHp;
@@ -71,8 +75,9 @@ function damage(victim, dmg, attacker, wep) {
     feed(victim.w.startsWith('S') ? `${victim.name} was shot in the back by their own ${wep} — the universe is round` : `${victim.name} fragged themselves`);
   } else if (attacker) {
     attacker.score += 3;
-    feed(`${attacker.name} ▸ ${victim.name}`);
-  } else feed(`${victim.name} was rammed by a drone`);
+    attacker.kills = (attacker.kills || 0) + 1;
+    killFeed(`${attacker.name} ▸ ${victim.name}`, attacker, victim, wep);
+  } else killFeed(`${victim.name} was rammed by a drone`, null, victim, 'drone');
   send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'a drone', wep });
 }
 
@@ -101,6 +106,7 @@ function onNpcHit(shooter, msg) {
   const d = W?.drones.get(msg.id);
   if (!d) return;
   d.hp -= clampDmg(msg.wep, msg.dmg);
+  send(shooter.ws, { t: 'hc', kill: d.hp <= 0, npc: 'drone' });
   if (d.hp > 0) return;
   W.drones.delete(d.id);
   shooter.score += 1;
@@ -167,7 +173,7 @@ function tick(dt) {
   if (!players.size) return;
   broadcast({
     t: 'snap',
-    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m, pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
+    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m, pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
     d: Object.fromEntries(Object.values(worlds).filter((W) => W.drones.size).map((W) => [W.key, [...W.drones.values()].map((d) => ({ id: d.id, m: Array.from(d.M) }))])),
     k: pickups.snapshot(),
   });
@@ -180,7 +186,11 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/rooms') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(Object.fromEntries(Object.keys(worlds).map((k) => [k, inWorld(k).filter((p) => !p.bot).length]))));
+    // per world: human count, and who is there (for the menu's live preview)
+    res.end(JSON.stringify(Object.fromEntries(Object.keys(worlds).map((k) => {
+      const here = inWorld(k);
+      return [k, { n: here.filter((p) => !p.bot).length, who: here.map((p) => ({ name: p.name, color: p.color, bot: !!p.bot, score: p.score })) }];
+    }))));
     return;
   }
   const file = normalize(join(ROOT, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname)));
@@ -202,7 +212,7 @@ wss.on('connection', (ws) => {
     try { msg = JSON.parse(raw); } catch { return; }
     if (msg.t === 'join' && !me) {
       const id = nextId++;
-      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: worlds[msg.w] ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, deaths: 0, wep: 'rifle' };
+      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: worlds[msg.w] ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'rifle', dead: false };
       players.set(id, me);
       send(ws, { t: 'welcome', id, color: me.color });
       feed(`${me.name} entered ${WORLDS[me.w].name.toLowerCase()} space`);
@@ -215,6 +225,7 @@ wss.on('connection', (ws) => {
         me.pitch = +msg.pitch || 0;
         me.y = +msg.y || 0;
         if (typeof msg.wep === 'string') me.wep = msg.wep.slice(0, 12);
+        me.dead = !!msg.dead;
         break;
       case 'world':
         if (worlds[msg.w] && msg.w !== me.w) { me.w = msg.w; me.m = null; }

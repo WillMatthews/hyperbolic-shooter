@@ -11,43 +11,75 @@
     font: 15px/1.4 ui-monospace, 'JetBrains Mono', 'Fira Code', monospace; }
   canvas#gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
   .hud { position: fixed; pointer-events: none; text-shadow: 0 1px 3px #000a; }
+  body:not(.playing) .hud { visibility: hidden; }
   #world-label { top: 14px; left: 16px; font-size: 13px; color: var(--dim); }
   #world-label b { color: var(--gold); font-size: 16px; }
-  #stats { bottom: 18px; left: 16px; width: 260px; }
-  #hpbar { height: 10px; background: #0008; border-radius: 5px; overflow: hidden; margin-top: 4px; }
-  #hpfill { height: 100%; width: 100%; background: linear-gradient(90deg, #ff5c5c, #ffc23d); transition: width 0.15s; }
-  #crosshair { left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; }
-  #crosshair::before, #crosshair::after { content: ''; position: absolute; background: var(--ink); opacity: 0.85; }
-  #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
-  #crosshair::after { top: 8px; left: 0; height: 2px; width: 18px; }
+  #hudfx { inset: 0; width: 100%; height: 100%; }
+  #stats { bottom: 18px; left: 16px; width: 230px; }
+  #scoreline { font-size: 12px; color: var(--dim); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #scoreline b { color: var(--ink); font-weight: normal; }
+  #hp { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid #fff2; border-radius: 8px; padding: 6px 10px; }
+  #hpnum { font-size: 26px; font-weight: bold; min-width: 2.2em; text-align: right; color: var(--ink); line-height: 1; }
+  #hp small { color: var(--dim); font-size: 10px; letter-spacing: 0.1em; }
+  #hpbar { flex: 1; height: 8px; background: #0009; border-radius: 4px; overflow: hidden; }
+  #hpfill { height: 100%; width: 100%; background: linear-gradient(90deg, #ff7a3d, #ffc23d); transition: width 0.15s; }
+  #hp.low { border-color: #ff3b3b; animation: lowhp 0.8s ease-in-out infinite; }
+  #hp.low #hpnum { color: #ff5a5a; }
+  #hp.low #hpfill { background: #ff3b3b; }
+  @keyframes lowhp { 50% { box-shadow: 0 0 18px #ff2a2aaa; background: rgba(90, 10, 16, 0.8); } }
   #minimap { top: 12px; right: 12px; width: 190px; height: 190px; }
-  #feed { top: 214px; right: 16px; text-align: right; font-size: 13px; }
-  #feed div { margin-bottom: 3px; animation: fade 6s forwards; }
+  #feed { top: 214px; right: 16px; text-align: right; font-size: 13px; max-width: calc(100vw - 32px); }
+  #feed div { margin-bottom: 4px; padding: 2px 8px; border-radius: 4px; background: rgba(15, 8, 25, 0.55); display: table; margin-left: auto; animation: fade 6s forwards; }
+  #feed div.note { color: var(--dim); background: none; }
+  #feed .wep { color: var(--dim); font-size: 11px; margin: 0 6px; padding: 0 5px; border: 1px solid #fff3; border-radius: 3px; }
   @keyframes fade { 0%, 80% { opacity: 1 } 100% { opacity: 0 } }
+  #death { left: 0; right: 0; top: 22%; text-align: center; display: none; padding: 14px 16px 12px; background: linear-gradient(90deg, transparent, rgba(12, 6, 20, 0.72) 25%, rgba(12, 6, 20, 0.72) 75%, transparent); }
+  #death-title { font-size: 28px; letter-spacing: 0.14em; color: #ff5a5a; font-weight: bold; }
+  #death-sub { font-size: 15px; color: var(--gold); margin-top: 4px; letter-spacing: 0.06em; }
+  #death-count { font-size: 13px; color: var(--dim); margin-top: 14px; }
+  #shield { inset: 0; opacity: 0; box-shadow: inset 0 0 90px 10px rgba(110, 220, 255, 0.55); background: rgba(110, 220, 255, 0.05); }
+  @media (max-width: 1100px) { #stats { bottom: 64px; } }
   #flash { inset: 0; background: radial-gradient(transparent 40%, #ff2a2a); opacity: 0; transition: opacity 0.3s; }
   #status { bottom: 18px; right: 16px; font-size: 12px; color: var(--dim); }
-  #scores { left: 50%; top: 18%; transform: translateX(-50%); background: var(--panel); padding: 14px 20px; border-radius: 10px; display: none; min-width: 320px; }
+  #scores { left: 50%; top: 14%; transform: translateX(-50%); background: rgba(16, 9, 26, 0.86); border: 1px solid #fff2; padding: 14px 18px; border-radius: 10px; display: none; min-width: min(420px, calc(100vw - 32px)); }
   #scores table { width: 100%; border-collapse: collapse; }
-  #scores td, #scores th { padding: 3px 10px; text-align: left; }
-  #scores th { color: var(--dim); font-weight: normal; border-bottom: 1px solid #fff3; }
+  #scores td, #scores th { padding: 3px 10px; text-align: right; }
+  #scores td:first-child, #scores th:first-child { text-align: left; }
+  #scores th { color: var(--dim); font-weight: normal; font-size: 12px; }
+  #scores tr.grp td { text-align: left; color: var(--gold); padding-top: 10px; border-bottom: 1px solid #fff2; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; }
+  #scores tr.grp span { color: var(--dim); text-transform: none; letter-spacing: 0; margin-left: 6px; }
+  #scores tr.me { background: #ffc23d1c; }
+  #scores small { color: var(--dim); }
   #pflash { inset: 0; opacity: 0; }
   #ptitle { left: 0; right: 0; top: 30%; text-align: center; font-size: 30px; letter-spacing: 0.18em; color: var(--gold); opacity: 0; }
   .tag { position: fixed; transform: translate(-50%, -100%); font-size: 12px; pointer-events: none; white-space: nowrap; text-shadow: 0 1px 2px #000; }
 
-  #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px;
+  #menu { position: fixed; inset: 0; display: flex; padding: 16px;
     background: radial-gradient(circle at 50% 40%, #2a1640ee, #0b0612f4); overflow-y: auto; }
   #menu .box { max-width: 860px; width: 100%; }
   #menu h1 { font-size: 46px; margin: 0; letter-spacing: 0.08em; color: var(--gold); }
   #menu .sub { color: var(--dim); margin: 2px 0 22px; }
   #menu label { color: var(--dim); font-size: 13px; }
-  #name { background: #0006; border: 1px solid #fff3; color: var(--ink); font: inherit; padding: 8px 10px; border-radius: 6px; width: 220px; margin: 4px 0 20px; display: block; }
+  #name { background: #0006; border: 1px solid #fff3; color: var(--ink); font: inherit; padding: 8px 10px; border-radius: 6px; width: 220px; max-width: 100%; margin: 4px 0 0; display: block; }
+  .top { display: flex; flex-wrap: wrap; gap: 14px 28px; align-items: flex-start; margin-bottom: 20px; }
+  details.opts { background: #ffffff0a; border: 1px solid #fff2; border-radius: 8px; padding: 6px 12px; flex: 1; min-width: min(280px, 100%); }
+  details.opts summary { cursor: pointer; color: var(--dim); font-size: 13px; }
+  #settings { display: grid; gap: 6px; padding: 8px 0 4px; }
+  .set { display: grid; grid-template-columns: 1fr auto; gap: 0 10px; font-size: 12px; }
+  .set output { color: var(--gold); }
+  .set input { grid-column: 1 / -1; width: 100%; accent-color: var(--gold); }
   .worlds { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
   .world { background: #ffffff0d; border: 1px solid #fff2; border-radius: 10px; padding: 14px; cursor: pointer; text-align: left; color: inherit; font: inherit; transition: transform 0.1s, border-color 0.1s; }
   .world:hover { transform: translateY(-2px); border-color: var(--gold); }
   .world h2 { margin: 0 0 2px; font-size: 19px; color: var(--gold); }
   .world .k { font-size: 12px; color: var(--dim); }
   .world p { font-size: 13px; margin: 8px 0 0; color: #fff4dccc; }
-  .world .n { font-size: 12px; margin-top: 10px; color: #7dff6b; }
+  .world .n { font-size: 12px; margin-top: 10px; color: var(--dim); min-height: 1.4em; }
+  .world .n b { font-weight: normal; margin-right: 4px; }
+  .world .n small { opacity: 0.6; margin-right: 6px; font-size: 10px; }
+  .world .n .empty { opacity: 0.6; }
+  #menu .box { margin: auto; }
+  @media (max-width: 520px) { #menu h1 { font-size: 34px; } .worlds { grid-template-columns: 1fr; } #keys kbd { white-space: nowrap; } }
   #keys { color: var(--dim); font-size: 12px; margin-top: 22px; line-height: 1.8; }
   #keys kbd { border: 1px solid #fff4; border-radius: 4px; padding: 0 5px; color: var(--ink); }
   #weapons { bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; }
@@ -65,10 +97,12 @@
 <canvas id="gl"></canvas>
 
 <div class="hud" id="world-label"></div>
-<div class="hud" id="crosshair"></div>
+<canvas class="hud" id="hudfx"></canvas>
 <canvas class="hud" id="minimap" width="380" height="380"></canvas>
 <div class="hud" id="feed"></div>
-<div class="hud" id="stats"><span id="score"></span><div id="hpbar"><div id="hpfill"></div></div></div>
+<div class="hud" id="stats"><div id="scoreline"></div><div id="hp"><span id="hpnum">100</span><small>HP</small><div id="hpbar"><div id="hpfill"></div></div></div></div>
+<div class="hud" id="shield"></div>
+<div class="hud" id="death"><div id="death-title"></div><div id="death-sub"></div><div id="death-count"></div></div>
 <div class="hud" id="weapons"></div>
 <div class="hud" id="status">offline</div>
 <div class="hud" id="scores"></div>
@@ -82,8 +116,10 @@
     <h1>HYPO</h1>
     <div class="sub">a multiplayer shooter in non-euclidean space</div>
     <button id="resume">▶ Resume</button>
-    <label for="name">your name</label>
-    <input id="name" maxlength="16" placeholder="anon">
+    <div class="top">
+      <div><label for="name">your name</label><input id="name" maxlength="16" placeholder="anon"></div>
+      <details class="opts"><summary>settings</summary><div id="settings"></div></details>
+    </div>
     <div class="worlds" id="worlds"></div>
     <div id="keys">
       <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump &nbsp; <kbd>1–4</kbd> <kbd>wheel</kbd> weapon &nbsp; <kbd>Q</kbd> last weapon &nbsp;

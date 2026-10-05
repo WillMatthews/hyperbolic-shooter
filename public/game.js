@@ -3,13 +3,15 @@ import { WEAPONS, DRONE } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, setVolume } from './audio.js';
-import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons } from './weapons.js';
+import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil } from './weapons.js';
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
+import { drawSky } from './sky.js';
+import * as hud from './hud.js';
+import { initSettings, refreshMenu } from './menu.js';
 
 const $ = (id) => document.getElementById(id);
 const WHITE = [1, 1, 1];
 const hexRGB = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
 // ---------------------------------------------------------------- state
 //
@@ -27,6 +29,10 @@ let pickups = {};                           // world key → [available, …]
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
 const settings = { sens: 1, fov: 75, vol: 0.8 };
+const DEATH_T = 2.5, SPAWN_PROT = 1;
+let death = null;                           // death cam: {M, y, by, yaw, pitch}
+let protT = 0;                              // spawn protection left
+let localHitT = 0;                          // last local hit marker (dedupes the server's 'hc')
 
 const worldDrones = (key) => drones.get(key) || drones.set(key, new Map()).get(key);
 
@@ -41,7 +47,7 @@ function enterWorld(key, M) {
 }
 
 function newPlayer(key) {
-  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, hp: 100, score: 0, deaths: 0, fireT: 0, wep: 'rifle', hurt: new Set() };
+  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'rifle', hurt: new Set(), dead: false, deadT: 0 };
   bullets = []; sparks = [];
   enterWorld(key);
 }
@@ -49,6 +55,41 @@ function newPlayer(key) {
 function respawn() {
   me.M = view.randomSpawn();
   me.y = 0; me.vy = 0; me.pitch = 0;
+  me.dead = false; death = null;
+  protT = SPAWN_PROT;
+  hud.hideDeath();
+  hud.clearHurts();
+}
+
+// Killed: freeze, explode, and hand the camera to the death cam for DEATH_T.
+function die(msg) {
+  explode(me.w, me.M, hexRGB(myColor));
+  flash(1);
+  sfx('die');
+  me.dead = true; me.deadT = DEATH_T; firing = false;
+  const r = remotes.get(msg.by);
+  death = { M: me.M.slice(), y: me.y, by: msg.by, yaw: 0, pitch: 0.6, back: 0 };
+  const self = msg.by === myId, drone = msg.wep === 'drone';
+  hud.showDeath(drone ? 'RAMMED BY A DRONE' : self ? 'YOU FRAGGED YOURSELF' : `FRAGGED BY ${(r?.name || msg.byName || '?').toUpperCase()}`,
+    drone ? '' : `— ${hud.wepName(msg.wep)} —`);
+}
+
+// Report damage to myself (victims self-report). from: world point it came
+// from, used when the attacker isn't standing in my world (or for splash).
+function takeHit(msg, from, amount = 0.6) {
+  if (me.dead || protT > 0) return false;
+  net(msg);
+  flash(amount);
+  sfx('hurt');
+  const r = remotes.get(msg.by);
+  const src = msg.wep !== 'rocket' && r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : from;
+  if (src) hud.hurtFrom(me.w, src);
+  return true;
+}
+function hitMark(kill = false) {
+  hud.hitMarker(kill);
+  if (!kill) { localHitT = performance.now(); sfx('hit'); }
+  return true;
 }
 
 // ---------------------------------------------------------------- networking
@@ -75,13 +116,13 @@ function onMsg(msg) {
     case 'snap': {
       const seen = new Set();
       for (const p of msg.p) {
-        if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.deaths = p.deaths; continue; }
+        if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.kills = p.kills || 0; me.deaths = p.deaths; continue; }
         seen.add(p.id);
         let r = remotes.get(p.id);
         if (!r) remotes.set(p.id, (r = { M: null, target: null }));
         if (r.w !== p.w) r.M = null; // changed world: snap, don't interpolate
         if (p.dead && !r.dead && r.M && r.w === p.w) explode(r.w, r.M, r.rgb);
-        Object.assign(r, { w: p.w, name: p.name, color: p.color, rgb: hexRGB(p.color), pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, deaths: p.deaths, bot: p.bot, dead: p.dead, wep: p.wep });
+        Object.assign(r, { w: p.w, name: p.name, color: p.color, rgb: hexRGB(p.color), pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, dead: p.dead, wep: p.wep });
         r.target = p.m ? Float64Array.from(p.m) : null;
         if (!r.M && r.target) r.M = r.target.slice();
       }
@@ -119,18 +160,16 @@ function onMsg(msg) {
       if (msg.w === me.w) sfx('boom', 0.7);
       break;
     case 'died':
-      explode(me.w, me.M, hexRGB(myColor));
-      respawn();
-      flash(1);
-      sfx('die');
+      die(msg);
       break;
-    case 'feed': {
-      const d = document.createElement('div');
-      d.textContent = msg.text;
-      $('feed').prepend(d);
-      while ($('feed').children.length > 6) $('feed').lastChild.remove();
+    case 'hc':
+      // the server confirms a hit; local npc hits already showed one
+      if (msg.kill || performance.now() - localHitT > 250) hitMark(!!msg.kill);
+      if (msg.kill) sfx('hit', 1.2);
       break;
-    }
+    case 'feed':
+      hud.addFeed(msg);
+      break;
     case 'leave':
       remotes.delete(msg.id);
       break;
@@ -155,13 +194,13 @@ addEventListener('keydown', (e) => {
 addEventListener('keyup', (e) => keys.delete(e.code));
 addEventListener('blur', () => { keys.clear(); firing = false; });
 canvas.addEventListener('mousedown', (e) => {
-  if (e.button !== 0 || !playing) return;
+  if (e.button !== 0 || !playing || me.dead) return;
   firing = true;
   if (me.fireT <= 0) fire();
 });
 addEventListener('mouseup', () => (firing = false));
 addEventListener('mousemove', (e) => {
-  if (!playing || document.pointerLockElement !== canvas) return;
+  if (!playing || me.dead || document.pointerLockElement !== canvas) return;
   const s = 0.0022 * settings.sens;
   me.M = mul(me.M, view.sp.rot(0, 2, e.movementX * s));
   me.pitch = Math.max(-1.5, Math.min(1.5, me.pitch - e.movementY * s));
@@ -171,7 +210,36 @@ addEventListener('mousemove', (e) => {
 
 function camera() {
   const sp = view.sp;
+  if (death) return deathCamera();
   return mul(mul(me.M, sp.trans(1, view.dim.eye + me.y)), sp.rot(1, 2, me.pitch));
+}
+
+// Up and back from where I died, looking down at the spot — or toward the
+// killer when they're in this world. Eases out from the eye over ~0.8 s.
+function deathCamera() {
+  const sp = view.sp, sc = view.W.scale, D = death;
+  const e = 1 - (1 - Math.min(1, (DEATH_T - me.deadT) / 0.8)) ** 3;
+  const h = view.dim.eye + D.y + 0.75 * sc * e;
+  return mul(mul(mul(mul(D.M, sp.rot(0, 2, D.yaw)), sp.trans(2, D.back * e)), sp.trans(1, h)), sp.rot(1, 2, -D.pitch * e));
+}
+
+// steer the death cam: face the killer if visible here, else drift round the spot
+function updateDeathCam(dt) {
+  const sp = view.sp, sc = view.W.scale, D = death, k = remotes.get(D.by);
+  let yaw = D.yaw + dt * 0.35, pitch = 0.85;
+  if (k?.M && k.w === me.w && !k.dead && D.by !== myId) {
+    const q = sp.apply(sp.inv(D.M), pos(k.M));
+    yaw = Math.atan2(q[0], -q[2]);
+    pitch = 0.6;
+  }
+  const dy = Math.atan2(Math.sin(yaw - D.yaw), Math.cos(yaw - D.yaw));
+  D.yaw += dy * Math.min(1, dt * 5);
+  D.pitch += (pitch - D.pitch) * Math.min(1, dt * 4);
+  // back off as far as 1 unit, but not into scenery
+  let back = 1 * sc;
+  const F = mul(D.M, sp.rot(0, 2, D.yaw));
+  while (back > 0.1 * sc && solidAt(sp, view.T, sp.lift(pos(mul(F, sp.trans(2, back))), 0.05 * sc), sc)) back -= 0.1 * sc;
+  D.back = back;
 }
 const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
 
@@ -218,17 +286,26 @@ function move(dt) {
 }
 
 function update(dt) {
-  if (playing) {
+  if (me.dead) {
+    me.deadT -= dt;
+    updateDeathCam(dt);
+    hud.deathCountdown(me.deadT);
+    if (me.deadT <= 0) respawn();
+  } else if (playing) {
     move(dt);
     if (firing && me.fireT <= 0) fire();
   }
+  protT = Math.max(0, protT - dt);
+  hud.shield(protT > 0 ? 0.35 + 0.65 * protT / SPAWN_PROT : 0);
   me.fireT -= dt;
   updateWeapons(dt);
   const sp = view.sp, d = view.dim;
   sp.planeFix(me.M);
-  me.vy -= d.grav * dt;
-  me.y = Math.max(0, me.y + me.vy * dt);
-  if (me.y === 0) me.vy = Math.max(0, me.vy);
+  if (!me.dead) {
+    me.vy -= d.grav * dt;
+    me.y = Math.max(0, me.y + me.vy * dt);
+    if (me.y === 0) me.vy = Math.max(0, me.vy);
+  }
 
   for (const r of remotes.values()) if (r.M) approach(getWorld(r.w).sp, r, dt * 12, getWorld(r.w).W.scale);
   for (const [key, map] of drones) {
@@ -255,7 +332,7 @@ function update(dt) {
           net({ t: 'npc', kind: 'drone', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
           b.dead = true;
           explode(b.w, dr.M, [1, 0.9, 0.5], 6);
-          sfx('hit');
+          hitMark();
           break;
         }
       if (!b.dead)
@@ -263,38 +340,33 @@ function update(dt) {
           if (r.bot && !r.dead && r.M && r.w === b.w && bsp.dist(bp, centerOf(v, r.M, r.y)) < v.dim.hitR) {
             net({ t: 'npc', kind: 'bot', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
             b.dead = true;
-            sfx('hit');
+            hitMark();
             break;
           }
     }
-    if (!b.dead && b.w === me.w && (b.owner !== myId || b.age > 0.4) && sp.dist(bp, myC) < d.hitR) {
-      net({ t: 'hit', by: b.owner, wep: b.wep, dmg: wep.dmg, bid: b.bid });
+    if (!b.dead && b.w === me.w && (b.owner !== myId || b.age > 0.4) && sp.dist(bp, myC) < d.hitR &&
+        takeHit({ t: 'hit', by: b.owner, wep: b.wep, dmg: wep.dmg, bid: b.bid }, pos(mul(b.B, bsp.trans(2, 0.4 * sc)))))
       b.dead = true;
-      flash(0.6);
-      sfx('hurt');
-    }
   }
   bullets = bullets.filter((b) => !b.dead && b.age < (WEAPONS[b.wep] || WEAPONS.rifle).life);
 
   for (const [id, dr] of worldDrones(me.w))
-    if (!me.hurt.has(id) && sp.dist(sp.lift(pos(dr.M), DRONE.height * view.W.scale), myC) < (DRONE.radius + 0.05) * view.W.scale) {
+    if (!me.hurt.has(id) && sp.dist(sp.lift(pos(dr.M), DRONE.height * view.W.scale), myC) < (DRONE.radius + 0.05) * view.W.scale &&
+        takeHit({ t: 'hit', wep: 'drone', drone: id, w: me.w }, pos(dr.M), 0.8))
       me.hurt.add(id);
-      net({ t: 'hit', wep: 'drone', drone: id, w: me.w });
-      flash(0.8);
-      sfx('hurt');
-    }
 
   pickT -= dt;
-  const pk = me.hp < 100 && pickT <= 0 ? view.pickupNear(pickups[me.w], me.M) : -1;
+  const pk = me.hp < 100 && pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M) : -1;
   if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.4; }
 
   for (const s of sparks) { s.B = mul(s.B, getWorld(s.w).sp.trans(2, -s.v * dt)); s.age += dt; }
   sparks = sparks.filter((s) => s.age < s.life);
 
+  hudDt += dt;
   netT -= dt;
   if (netT <= 0) {
     netT = 0.05;
-    net({ t: 's', m: Array.from(me.M), pitch: me.pitch, y: me.y, wep: me.wep });
+    net({ t: 's', m: Array.from(me.M), pitch: me.pitch, y: me.y, wep: me.wep, dead: me.dead });
   }
 }
 let netT = 0;
@@ -310,7 +382,7 @@ function renderWorld(v, V, sign, clip = null) {
   const m = v.meshes, sp = v.sp, sc = v.W.scale;
   for (const r of remotes.values())
     if (r.M && r.w === v.key && !r.dead) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
-  if (sign < 0 && v === view && !clip) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
+  if (sign < 0 && v === view && !clip && !me.dead) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
   for (const d of worldDrones(v.key).values()) {
     const bob = Math.sin(d.spin * 1.7) * 0.02 * sc;
     draw(m.drone, mul(mul(d.M, sp.trans(1, DRONE.height * sc + bob)), sp.rot(0, 2, d.spin)), WHITE);
@@ -326,15 +398,15 @@ function render() {
   const [w, h] = resize();
   setFov(settings.fov, w, h);
   const W = view.W;
-  gl.clearColor(W.sky[0], W.sky[1], W.sky[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
   const C = camera();
   V = view.sp.inv(C);
+  drawSky(view, C, V);
   for (const sign of W.K > 0 ? [1, -1] : [1]) renderWorld(view, V, sign);
   renderPortals(view, C, V, renderWorld);
   drawWeapons();
-  drawHUD();
+  drawHUD(C);
 }
 
 // ---------------------------------------------------------------- HUD
@@ -390,10 +462,11 @@ function drawMinimap() {
 }
 
 // Floating HTML labels: call tag() per label each frame, then flushTags().
-let tagN = 0;
-function tag(p, text, color) {
+// Labels behind scenery are hidden (hud.labelHidden samples the sight line).
+let tagN = 0, tagC = null;
+function tag(p, text, color, key = text) {
   const s = toScreen(p);
-  if (!s) return;
+  if (!s || hud.labelHidden(key, view, tagC, p)) return;
   const box = $('tags');
   if (box.children.length <= tagN) { const d = document.createElement('div'); d.className = 'tag hud'; box.append(d); }
   const el = box.children[tagN++];
@@ -409,28 +482,26 @@ function flushTags() {
   tagN = 0;
 }
 
-function drawHUD() {
+let hudDt = 0; // sim time since the last HUD draw (advanced in update)
+function drawHUD(C) {
   drawMinimap();
-  $('hpfill').style.width = `${Math.max(0, me.hp)}%`;
-  $('score').textContent = `${myName}   score ${me.score}   deaths ${me.deaths}   ${WEAPONS[me.wep].name}`;
+  hud.drawStats(me, myName);
+  hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead);
+  hudDt = 0;
 
-  const sp = view.sp;
-  for (const r of remotes.values()) {
+  const sp = view.sp, sc = view.W.scale;
+  tagC = C;
+  for (const [id, r] of remotes) {
     if (!r.M || r.w !== me.w || r.dead) continue;
-    const p = sp.apply(mul(V, r.M), sp.fermi(0, 0.4 * view.W.scale + r.y, 0));
-    if (sp.dist(p, ORIGIN) > view.W.cull * 0.7) continue;
-    tag(p, `${r.name} ${'▮'.repeat(Math.ceil(r.hp / 25))}`, r.color);
+    const p = sp.apply(mul(V, r.M), sp.fermi(0, 0.4 * sc + r.y, 0));
+    if (sp.dist(p, ORIGIN) > Math.min(view.W.cull * 0.7, 7 * sc)) continue;
+    tag(p, `${r.name} ${'▮'.repeat(Math.max(0, Math.ceil(r.hp / 25)))}`, r.color, `p${id}`);
   }
   portalTags(view, V, tag);
   flushTags();
 
-  const sc = $('scores');
-  sc.style.display = keys.has('Tab') ? 'block' : 'none';
-  if (keys.has('Tab')) {
-    const rows = [{ name: myName, color: myColor, score: me.score, deaths: me.deaths, w: me.w }, ...remotes.values()].sort((a, b) => b.score - a.score);
-    sc.innerHTML = `<table><tr><th>player</th><th>world</th><th>score</th><th>deaths</th></tr>${rows
-      .map((r) => `<tr style="color:${r.color}"><td>${esc(r.name)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${WORLDS[r.w]?.name || ''}</td><td>${r.score}</td><td>${r.deaths}</td></tr>`).join('')}</table>`;
-  }
+  const show = keys.has('Tab');
+  hud.drawScores(show, show ? [{ name: myName, color: myColor, score: me.score, kills: me.kills, deaths: me.deaths, w: me.w, me: true }, ...remotes.values()] : []);
 }
 
 let flashT = 0;
@@ -440,17 +511,6 @@ function flash(a, col = '#ff2a2a') { $('flash').style.background = `radial-gradi
 
 try { myName = localStorage.getItem('hypo-name') || ''; } catch { /* storage blocked */ }
 $('name').value = myName;
-
-async function refreshMenu() {
-  let counts = {};
-  try { counts = await (await fetch('/rooms')).json(); } catch { /* offline */ }
-  $('worlds').innerHTML = Object.values(WORLDS).map((w) => `
-    <button class="world" data-key="${w.key}">
-      <h2>${w.name}</h2><div class="k">curvature K = ${fmtK(w)} · {${w.p},${w.q}} tiling</div>
-      <p>${w.blurb}</p><div class="n">${counts[w.key] ? `${counts[w.key]} here` : '&nbsp;'}</div>
-    </button>`).join('');
-  for (const b of document.querySelectorAll('.world')) b.onclick = () => start(b.dataset.key);
-}
 
 function start(key) {
   myName = $('name').value.trim().slice(0, 16) || 'anon';
@@ -463,6 +523,7 @@ const lock = () => { try { canvas.requestPointerLock?.()?.catch?.(() => {}); } c
 function resume() {
   wantPlay = true;
   $('menu').style.display = 'none';
+  document.body.classList.add('playing');
   playing = true;
   lock();
 }
@@ -470,7 +531,7 @@ $('resume').onclick = resume;
 canvas.addEventListener('click', () => { if (playing && document.pointerLockElement !== canvas) lock(); });
 document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement === canvas) return;
-  if (wantPlay) { playing = false; wantPlay = false; firing = false; $('resume').style.display = 'inline-block'; $('menu').style.display = 'flex'; refreshMenu(); }
+  if (wantPlay) { playing = false; wantPlay = false; firing = false; $('resume').style.display = 'inline-block'; $('menu').style.display = 'flex'; document.body.classList.remove('playing'); refreshMenu(start); }
 });
 
 let last = performance.now();
@@ -483,18 +544,18 @@ function frame(now) {
 
 if (!gl || !main) $('menu-error').textContent = 'This game needs WebGL2.';
 else {
-  setVolume(settings.vol);
+  initSettings(settings, (s) => setVolume(s.vol));
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
-    remotes, worldDrones, net, camera, centerOf, flash, explode,
+    remotes, worldDrones, net, camera, centerOf, flash, explode, takeHit, hitMark,
   });
-  refreshMenu();
+  refreshMenu(start);
   const auto = new URLSearchParams(location.search).get('world');
   if (auto && WORLDS[auto]) start(auto);
   requestAnimationFrame(frame);
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, drones, remotes, keys, net, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, drones, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };
