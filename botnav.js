@@ -1,27 +1,21 @@
-// Bot navigation to a portal: a breadth-first search over the floor tiling's
-// neighbour graph (tile.nb) from the bot's tile to the portal's, then
+// Bot navigation to a portal (and, for CTF, to a point: pointNav): a
+// breadth-first search over the floor tiling's neighbour graph (tile.nb)
+// from the bot's tile to the portal's, then
 // waypoints just past each shared edge; near the portal the bot lines up in
 // front of the opening and walks straight through. The world's other portal
 // is walked round, props are left to the bots' local avoidance; a bot that
 // stops getting anywhere for STUCK s re-plans with the edge it was on banned.
 
 import { mul, pos, tileAt, walkable } from './public/geom.js';
-import { RING } from './public/shared.js';
+import { slotToward, ringDist } from './public/shared.js';
 
 const STUCK = 3;        // s neither getting closer nor moving before a re-plan
 const NEAR = 1.0;       // player units from the portal: line up and go through
 const LINE = 0.45;      // approach point in front of the opening, player units
 const MAX_PLANS = 4;    // re-plans before giving up on the trip
 
-// Portal slot in world `from` that leads round the ring towards world `to`.
-export function slotToward(from, to) {
-  const n = RING.length, f = (RING.indexOf(to) - RING.indexOf(from) + n) % n;
-  return f <= n - f ? 0 : 1;
-}
-export const ringDist = (a, b) => {
-  const n = RING.length, f = (RING.indexOf(b) - RING.indexOf(a) + n) % n;
-  return Math.min(f, n - f);
-};
+// the ring helpers live in shared.js (the client's compass uses them too)
+export { slotToward, ringDist };
 
 // Tile path from a to b avoiding banned edges ("i-j") and the tiles in `skip`
 // (other portals stand on their tile's centre), leaving a only by tiles
@@ -117,4 +111,46 @@ function rawPoint(W, b, nav, dt) {
   // a little past the edge into the next tile (a normalised blend stays on the geodesic)
   const a = pos(T.tiles[nav.path[nav.i]].M), c = pos(T.tiles[nav.path[nav.i + 1]].M);
   return sp.norm(a.map((x, k) => x * 0.35 + c[k] * 0.65));
+}
+
+// ---- a world point in the bot's own world (CTF: a flag, a stand, a carrier)
+
+// A fresh plan to world point p of W; nav.target may be moved as p moves
+// (re-plan when it changes tile: see pointNav).
+export function navToPoint(W, p) {
+  return { w: W.key, slot: -1, target: p, tile: tileAt(W.sp, W.tiling, p), path: null, i: 0, banned: new Set(), plans: 0, best: Infinity, stuckT: 0, slowT: 0, at: null };
+}
+
+// The world point to steer for this tick: tile by tile (off the portal
+// tiles, every opening walked round) and straight at the target on its
+// tile. A bot that stops making progress re-plans with that edge banned;
+// after MAX_PLANS it forgets the bans and starts over.
+export function pointNav(W, b, nav, dt) {
+  const { sp, tiling: T } = W, sc = W.world.scale, here = pos(b.M), d = sp.dist(here, nav.target);
+  nav.at ||= here;
+  if (d < nav.best - 0.1 * sc) { nav.best = d; nav.stuckT = nav.slowT = 0; nav.at = here; }
+  else if (sp.dist(here, nav.at) > 0.5 * sc) { nav.at = here; nav.slowT = 0; nav.stuckT += dt; }
+  else { nav.slowT += dt; nav.stuckT += dt; }
+  if (nav.slowT > STUCK || nav.stuckT > 2.5 * STUCK) {
+    nav.stuckT = nav.slowT = 0; nav.best = d; nav.at = here;
+    const i = nav.path?.[nav.i], j = nav.path?.[nav.i + 1];
+    if (++nav.plans > MAX_PLANS) { nav.plans = 0; nav.banned.clear(); }
+    else if (j !== undefined) { nav.banned.add(`${i}-${j}`); nav.banned.add(`${j}-${i}`); }
+    nav.path = null;
+  }
+  const cur = tileAt(sp, T, here);
+  if (cur === nav.tile || d < 0.6 * sc) return detour(W, nav, here, nav.target);
+  if (nav.path) {
+    const k = nav.path.indexOf(cur, Math.max(0, nav.i - 1));
+    if (k < 0) nav.path = null; else nav.i = k;
+  }
+  if (!nav.path) {
+    const skip = new Set(W.layout.portals.map((p) => p.tile));
+    nav.path = planPath(T, cur, nav.tile, nav.banned, skip) || planPath(T, cur, nav.tile, nav.banned) || planPath(T, cur, nav.tile, new Set());
+    nav.i = 0;
+    if (!nav.path) return detour(W, nav, here, nav.target);
+  }
+  if (nav.i >= nav.path.length - 1) return detour(W, nav, here, nav.target);
+  const a = pos(T.tiles[nav.path[nav.i]].M), c = pos(T.tiles[nav.path[nav.i + 1]].M);
+  return detour(W, nav, here, sp.norm(a.map((x, k) => x * 0.35 + c[k] * 0.65)));
 }

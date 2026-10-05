@@ -12,9 +12,14 @@
 //
 // Everything a lobby needs goes out as one {t:'lobby'} message on every change
 // and once a second while a match runs (time left, scoreboard).
+//
+// Team modes (tdm, ctf): each human picks red, blue or auto in the lobby;
+// at the start explicit picks stand and the rest (and every bot, as it
+// joins: teamFor) go to the smaller side. teamScore is the team frags in TDM
+// (a frag +1, a suicide or teamkill −1) and the captures in CTF.
 
 import { WORLDS } from './public/geom.js';
-import { DEFAULT_SETTINGS, cleanSettings, rulesOf, applyRules, itemsOn } from './public/modes.js';
+import { DEFAULT_SETTINGS, cleanSettings, rulesOf, applyRules, itemsOn, teamsOn, ctfOn, baseOf, TEAMS, TEAM } from './public/modes.js';
 
 const COUNTDOWN = 5000, INTERMISSION = 12000; // ms
 const CHAT_MAX = 160, CHAT_BURST = 3, CHAT_EVERY = 1500; // chars; messages, ms per refill
@@ -26,8 +31,10 @@ export function tally(p, wep, shots, hits) {
   a[0] += hits; a[1] += shots;
 }
 
-export function createMatch({ clients, players, colors, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels }) {
+export function createMatch({ clients, players, colors, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels, ctf }) {
   let phase = 'lobby', phaseEnd = 0, host = null, startWorld = 'E', results = null, lastSync = 0;
+  const teamScore = { red: 0, blue: 0 };
+  let teamLead = 'tied';
   let settings = { ...DEFAULT_SETTINGS, botSkill: bots.defaultSkill };
   let cut = 0; // bots the host kicked this match
   const called = new Set();
@@ -35,15 +42,34 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
   const left = () => (phase === 'lobby' ? 0 : Math.max(0, phaseEnd - Date.now()));
   const rules = () => rulesOf(settings);
 
-  const board = () => [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, bot: !!p.bot, score: p.score, kills: p.kills || 0, deaths: p.deaths || 0, w: p.w }));
+  const teams = () => phase !== 'lobby' && teamsOn(settings);
+  const board = () => [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, bot: !!p.bot, score: p.score, kills: p.kills || 0, deaths: p.deaths || 0, w: p.w, team: p.team || null }));
   function state() {
     return {
-      t: 'lobby', phase, left: left(), host, settings, world: startWorld, colors,
-      clients: humans().map((c) => ({ id: c.id, name: c.name, color: c.color, ready: !!c.ready, role: c.role, sitOut: !!c.sitOut })),
+      t: 'lobby', phase, left: left(), host, settings, world: startWorld, colors, teamScore,
+      clients: humans().map((c) => ({ id: c.id, name: c.name, color: c.color, ready: !!c.ready, role: c.role, sitOut: !!c.sitOut, pick: c.pick || 'auto', team: c.team || null })),
       board: phase === 'lobby' ? null : board(), results: phase === 'intermission' ? results : null,
     };
   }
   const sync = () => { lastSync = Date.now(); toAll(state()); };
+
+  // the smaller team (players in the match, bots included; ties go to the one behind)
+  function teamFor() {
+    const n = { red: 0, blue: 0 };
+    for (const p of players.values()) if (n[p.team] !== undefined) n[p.team]++;
+    if (n.red !== n.blue) return n.red < n.blue ? 'red' : 'blue';
+    if (teamScore.red !== teamScore.blue) return teamScore.red < teamScore.blue ? 'red' : 'blue';
+    return TEAMS[Math.floor(Math.random() * 2)];
+  }
+  // where a player (re)spawns: its team's base in CTF, else null (where it is)
+  const home = (p) => (teams() && ctfOn(settings) && p.team ? baseOf(settings, p.team) : null);
+  // TDM: "Red team leads" / "Blue team leads" / "Teams are tied" when it changes
+  function leadCall() {
+    const lead = teamScore.red > teamScore.blue ? 'red' : teamScore.blue > teamScore.red ? 'blue' : 'tied';
+    if (lead === teamLead) return;
+    teamLead = lead;
+    broadcast({ t: 'announce', key: lead === 'tied' ? 'teams_tied' : `${lead}_leads`, team: lead === 'tied' ? null : lead });
+  }
 
   function electHost() {
     if (!clients.has(host)) host = clients.keys().next().value ?? null;
@@ -64,15 +90,27 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
     pickups.reset(itemsOn(settings));
     barrels?.reset();
     bots.setSkill(settings.botSkill);
-    announcer.reset();
+    announcer.reset(teamsOn(settings));
+    teamScore.red = teamScore.blue = 0;
+    teamLead = 'tied';
     phase = 'countdown';
     phaseEnd = Date.now() + COUNTDOWN;
+    ctf.reset(settings);
+    // teams: explicit picks first, then the rest to the smaller side
+    const n = { red: 0, blue: 0 };
+    for (const c of humans()) {
+      c.team = teamsOn(settings) && !c.sitOut && TEAMS.includes(c.pick) ? c.pick : null;
+      if (c.team) n[c.team]++;
+    }
+    if (teamsOn(settings)) for (const c of going) if (!c.team) { c.team = n.red <= n.blue ? 'red' : 'blue'; n[c.team]++; }
     for (const c of humans()) {
       c.ready = false;
       if (c.sitOut) { c.role = 'spec'; send(c.ws, { t: 'spectate' }); }
-      else spawn(c, startWorld, phaseEnd);
+      else spawn(c, home(c) || startWorld, phaseEnd);
     }
-    feed(`${rules().name} in ${WORLDS[startWorld].name.toLowerCase()} space — frag limit ${settings.fragLimit || 'none'}, time limit ${settings.timeLimit ? `${settings.timeLimit} min` : 'none'}`);
+    const lim = ctfOn(settings) ? `capture limit ${settings.capLimit || 'none'}, red base in ${WORLDS[settings.redBase].name.toLowerCase()}, blue base in ${WORLDS[settings.blueBase].name.toLowerCase()} space`
+      : `${teamsOn(settings) ? 'team ' : ''}frag limit ${(teamsOn(settings) ? settings.teamFragLimit : settings.fragLimit) || 'none'}`;
+    feed(`${rules().name}${ctfOn(settings) ? '' : ` in ${WORLDS[startWorld].name.toLowerCase()} space`} — ${lim}, time limit ${settings.timeLimit ? `${settings.timeLimit} min` : 'none'}`);
     sync();
   }
 
@@ -92,8 +130,17 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
     const list = [...players.values()].sort((a, b) => rank({ score: a.score, deaths: a.deaths || 0, kills: a.kills || 0 }, { score: b.score, deaths: b.deaths || 0, kills: b.kills || 0 }));
     results = {
       why, mode: settings.mode,
-      rows: list.map((p) => ({ id: p.id, name: p.name, color: p.color, bot: !!p.bot, score: p.score, kills: p.kills || 0, deaths: p.deaths || 0, best: p.best || 0, acc: p.acc || {} })),
+      rows: list.map((p) => ({ id: p.id, name: p.name, color: p.color, bot: !!p.bot, score: p.score, kills: p.kills || 0, deaths: p.deaths || 0, best: p.best || 0, acc: p.acc || {}, team: p.team || null, caps: p.caps || 0 })),
     };
+    if (teams()) {
+      const win = teamScore.red > teamScore.blue ? 'red' : teamScore.blue > teamScore.red ? 'blue' : null;
+      results.teams = { ...teamScore };
+      results.win = win;
+      feed(win ? `${TEAM[win].name} team wins the match ${teamScore[win]}–${teamScore[win === 'red' ? 'blue' : 'red']}${why === 'time' ? ' on time' : ''}` : `The teams are tied ${teamScore.red}–${teamScore.blue}`);
+      broadcast({ t: 'announce', key: win ? `${win}_wins` : 'teams_tied', team: win });
+      sync();
+      return;
+    }
     const win = list[0];
     if (win) feed(`${win.name} wins the match${why === 'frags' ? '' : ' on time'}`);
     list.forEach((p, i) => {
@@ -111,7 +158,9 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
       if (c.role === 'player') unspawn(c, true);
       c.role = 'lobby';
       c.ready = false;
+      c.team = null;
     }
+    ctf.reset(DEFAULT_SETTINGS);
     applyRules(DEFAULT_SETTINGS);
     sync();
   }
@@ -127,9 +176,14 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
     get phase() { return phase; },
     get settings() { return settings; },
     rules,
+    teams,
+    teamFor,
+    home,
+    teamScore,
     live: () => phase === 'live',
-    // the match-wide bot pool when n worlds have humans in them (bots.js caps it)
-    botCount: (n) => (settings.bots ? Math.max(0, settings.botCount * n - cut) : 0),
+    // the match-wide bot pool when n worlds have humans in them (bots.js caps
+    // it); team modes keep it steady at two worlds' worth wherever people are
+    botCount: (n) => (settings.bots ? Math.max(0, settings.botCount * (teams() ? 2 : n) - cut) : 0),
 
     join(c) {
       const used = new Set(humans().map((x) => x.color));
@@ -151,13 +205,26 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
       else { tryStart(); sync(); }
     },
 
-    // a frag: spree bookkeeping and the frag limit
+    // a frag: spree bookkeeping, team frags (TDM) and the limits
     frag(attacker, victim) {
       victim.spree = 0;
-      if (!attacker || attacker === victim) return;
+      const mate = attacker && attacker !== victim && attacker.team && attacker.team === victim.team;
+      if (teams() && !ctfOn(settings)) {
+        const t = !attacker || attacker === victim ? victim.team : attacker.team;
+        if (t) { teamScore[t] += !attacker || attacker === victim || mate ? -1 : 1; leadCall(); }
+        if (phase === 'live' && settings.teamFragLimit && attacker?.team && teamScore[attacker.team] >= settings.teamFragLimit) end('frags');
+      }
+      if (!attacker || attacker === victim || mate) return;
       attacker.spree = (attacker.spree || 0) + 1;
       attacker.best = Math.max(attacker.best || 0, attacker.spree);
-      if (phase === 'live' && settings.fragLimit && attacker.score >= settings.fragLimit) end('frags');
+      if (phase === 'live' && !teams() && settings.fragLimit && attacker.score >= settings.fragLimit) end('frags');
+    },
+
+    // a flag capture (ctf.js): the capture limit
+    capture(team) {
+      teamScore[team]++;
+      if (phase === 'live' && settings.capLimit && teamScore[team] >= settings.capLimit) end('caps');
+      else sync();
     },
 
     tick() {
@@ -194,6 +261,11 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
           sync();
           tryStart();
           return;
+        case 'team': // red, blue or auto (the smaller side at the start)
+          if (phase !== 'lobby' || !['red', 'blue', 'auto'].includes(m.team)) return;
+          c.pick = m.team;
+          sync();
+          return;
         case 'color': {
           const col = String(m.c || '');
           if (!colors.includes(col) || humans().some((x) => x !== c && x.color === col)) return;
@@ -229,7 +301,8 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
         }
         case 'play': // join the running match, or come back from spectating
           if ((phase === 'countdown' || phase === 'live') && c.role !== 'player') {
-            const w = Object.hasOwn(WORLDS, m.w) ? m.w : startWorld;
+            if (teams() && !c.team) c.team = TEAMS.includes(c.pick) ? c.pick : teamFor();
+            const w = home(c) || (Object.hasOwn(WORLDS, m.w) ? m.w : startWorld);
             spawn(c, w, phase === 'countdown' ? phaseEnd : 0);
             feed(`${c.name} joined the match`);
             sync();

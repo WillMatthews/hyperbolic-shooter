@@ -20,15 +20,22 @@
 // (any world without humans) walks through portals (botnav.js) towards the
 // nearest world short of bots. They also chase a target that escapes through
 // a portal, and roam towards human worlds when idle with nobody about.
+//
+// Teams: a bot joins the smaller side (teamFor) and never targets a
+// teammate. In CTF it respawns at its base, and an objective replaces the
+// balancing, roaming and chasing: defenders (a third of each side) hold the
+// stand, attackers go for the enemy flag (wherever it is, through portals)
+// and carry it home, and when their own flag is away the defenders and half
+// the attackers hunt it down (the carrier, across portals) or return it.
 
-import { ORIGIN, mul, pos, solidAt, walkable, propNear, TOWER_H } from './public/geom.js';
+import { ORIGIN, mul, pos, solidAt, walkable, propNear, tileAt, TOWER_H } from './public/geom.js';
 import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, useful, spreadIn, bodyY } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
 import { pmove } from './public/movement.js';
 import { raySegments, blocked, crossed } from './public/portalgeo.js';
 import { tally } from './match.js';
 import { pickSpawn } from './spawns.js';
-import { navTo, navPoint, slotToward, ringDist } from './botnav.js';
+import { navTo, navPoint, slotToward, ringDist, navToPoint, pointNav } from './botnav.js';
 
 const RL = ARSENAL.rl;
 const SELF_SPLASH = 0.5;   // own rockets hurt half (as for humans)
@@ -49,6 +56,8 @@ const MAX_CHASE = 2;       // bots chasing one player through portals
 const BACK_MS = 10000;     // no going back through the arrival portal this soon (unless chasing)
 const ROAM = 8;            // s idle with nobody about before roaming to another world
 const SPREAD = 0.35;       // a target's distance grows this much per other bot already on it
+const DEFEND = 1 / 3;      // CTF: share of each side's bots that hold their stand
+const GUARD_R = 1.2;       // player units: defenders patrol this close to their stand
 const TAU = 2 * Math.PI;
 const rand = (a, b) => a + Math.random() * (b - a);
 const clamp = (x, a) => Math.max(-a, Math.min(a, x));
@@ -80,13 +89,17 @@ const LEVELS = {
 export const BOT_SKILL = Math.max(1, Math.min(5, Math.round(+process.env.HYPO_BOT_SKILL || 2)));
 
 // count(n): the bot pool while n worlds have humans in them; live(): may bots
-// move and shoot; kit(): a spawn loadout
-export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId, colors, count, live, kit }) {
+// move and shoot; kit(): a spawn loadout; teams(): team mode on; teamFor():
+// the side a new bot joins; home(b): the world b respawns in (CTF base) or
+// null; anchor(b, w): where b's side gathers in w (spawns.js); ctf: ctf.js
+export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId, colors, count, live, kit,
+  teams = () => false, teamFor = () => null, home = () => null, anchor = () => null, ctf = null }) {
   let rockets = []; // {w, B, age, owner, bid}
   let seq = 0, level = BOT_SKILL;
   const stats = { fired: { mg: 0, lg: 0, rg: 0, rl: 0 }, hits: { mg: 0, lg: 0, rg: 0, rl: 0 }, losBlocked: 0, crossings: 0, chases: 0, roams: 0, gaveUp: 0 };
 
-  const spawnFrame = (W, self = null) => pickSpawn(W, players, self);
+  const spawnFrame = (W, self = null) => pickSpawn(W, players, self, anchor(self, W.key));
+  const capture = () => !!ctf?.on && teams();
   const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + bodyY(p.crouch) * W.W.scale);
 
   // The level's numbers with ±12 % per-bot jitter, so a lobby isn't uniform.
@@ -106,9 +119,11 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const free = BOT_NAMES.filter((n) => !used.has(n));
     const id = newId();
     const name = free.length ? free[Math.floor(Math.random() * free.length)] : `Bot ${id}`;
-    const M = spawnFrame(W);
+    const team = teams() ? teamFor() : null, hw = team && home({ team });
+    if (hw) W = worlds[hw];
+    const M = spawnFrame(W, { team });
     players.set(id, {
-      id, ws: null, bot: true, name, color: colors[id % colors.length], w: W.key, M, m: Array.from(M),
+      id, ws: null, bot: true, name, color: colors[id % colors.length], w: W.key, M, m: Array.from(M), team, role: null,
       pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: PLAYER.maxHp, score: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT,
       respawnT: 0, strafe: 1, strafeT: rand(1, 3), fireT: rand(0.6, 1.2), wander: 0, wepT: 0, burstT: 0, wob: rand(0, 6),
       skill: skillOf(), tgt: null, seen: 0, track: null, est: null, losT: 0, los: true, turnW: 0, onT: 0, stuckT: 0, hopSide: 1, dodgeT: 0,
@@ -141,10 +156,21 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       shrinkT = 0;
       for (let i = bots.length; i < pool; i++) { const w = short(); add(worlds[w]); eff[w] = (eff[w] || 0) + 1; }
     } else if (bots.length > pool && (!pool || (shrinkT += dt) > SHRINK)) {
-      const spare = bots.sort((a, b) => !!hum[a.w] - !!hum[b.w] || !!a.tgt - !!b.tgt).slice(0, bots.length - pool);
+      const side = {}; // team modes: the bigger side gives up bots first
+      for (const p of players.values()) if (p.team) side[p.team] = (side[p.team] || 0) + 1;
+      const spare = bots.sort((a, b) => (side[b.team] || 0) - (side[a.team] || 0) || !!hum[a.w] - !!hum[b.w] || !!a.tgt - !!b.tgt).slice(0, bots.length - pool);
       for (const b of spare) { remove(b); eff[b.trip?.to ?? b.w]--; }
     } else if (bots.length === pool) shrinkT = 0;
-    if ((balanceT -= dt) <= 0) { balanceT = 1; balance(bots); }
+    if ((balanceT -= dt) <= 0) { balanceT = 1; if (capture()) roles(); else balance(bots); }
+  }
+
+  // CTF roles, re-dealt once a second: the lowest ids of each side defend
+  function roles() {
+    for (const t of ['red', 'blue']) {
+      const side = [...players.values()].filter((p) => p.bot && p.team === t).sort((a, b) => a.id - b.id);
+      const n = Math.round(side.length * DEFEND);
+      side.forEach((b, i) => (b.role = i < n ? 'defend' : 'attack'));
+    }
   }
 
   // Send bots in worlds over quota towards the nearest world under it.
@@ -255,10 +281,11 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     let best = null, bd = W.world.aggro;
     const skip = (key) => b.ignore && b.ignore.key === key && b.ignore.until > 0;
     for (const p of players.values()) {
-      if (p === b || p.w !== b.w || p.dead || !p.m) continue;
+      if (p === b || p.w !== b.w || p.dead || !p.m || (b.team && p.team === b.team)) continue;
       const key = `p${p.id}`;
       const dist = W.sp.dist(here, pos(p.m));
       let d = dist, on = 0;
+      if (p.flag) d *= 0.5; // a flag carrier first
       for (const o of players.values()) if (o.bot && o !== b && o.tgt === key) on++;
       d *= 1 + SPREAD * on;
       if (key === b.tgt) d *= STICKY;
@@ -534,6 +561,8 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const { sp } = W, sc = W.W.scale;
     if (b.dead) {
       if ((b.respawnT -= dt) > 0) return;
+      const hw = home(b);
+      if (hw && hw !== b.w) { b.w = hw; W = worlds[hw]; b.trip = b.nav = b.pnav = null; }
       b.M = spawnFrame(W, b);
       b.m = Array.from(b.M);
       b.dead = false;
@@ -546,7 +575,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     }
     if (b.ignore) b.ignore.until -= dt;
     const tgt = pickTarget(b, W, pos(b.M));
-    chase(b, W, tgt);
+    if (!capture()) chase(b, W, tgt);
     if (tgt?.key !== b.tgt) { b.tgt = tgt?.key ?? null; b.seen = 0; b.blockedT = 0; b.losT = 0; b.onT = 0; }
     b.seen += dt;
     b.wob += dt * rand(1.6, 3);
@@ -561,10 +590,11 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     // a portal it is heading for, or an item it wants, overrides the movement
     // (still facing and shooting the target): a chase first, then items in a
     // world with humans, then the trip
+    const obj = capture() ? objective(b, W, dt) : null;
     const item = seekItem(b, W, pos(b.M), dt, !!tgt);
-    const urgent = b.trip && (b.trip.why === 'chase' || !hum[b.w]);
+    const urgent = b.trip && (b.trip.why === 'chase' || b.trip.why === 'ctf' || !hum[b.w]);
     const portal = (!item || urgent) && tripPoint(b, W, tgt, dt);
-    const goal = portal || item;
+    const goal = portal || obj || item;
     if (b.exitT > 0) { // just came through: keep going the way we came out, clear of the arch
       b.exitT -= dt;
       const l = Math.hypot(b.vx, b.vz);
@@ -575,6 +605,34 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     }
     move(b, W, dt, cmd, !!tgt);
     worlds[b.w].layout.pickups.forEach((s) => pickups.take(b, s.id)); // whatever it walks over and can use
+  }
+
+  // ---- CTF objectives
+
+  // Where b should be going in CTF: another world → a 'ctf' trip (returns
+  // null; tripPoint steers for the portal); this world → the point to steer
+  // for, or null when it is there already (defenders inside their patrol).
+  function objective(b, W, dt) {
+    const sc = W.W.scale, here = pos(b.M), now = Date.now();
+    const mine = ctf.where(b.team), theirs = ctf.where(ctf.enemyOf(b.team)), stand = ctf.stand(b.team);
+    if (!mine || !theirs || !stand) return null;
+    const hunt = mine.state !== 'home' && (b.role === 'defend' || b.id % 2 === 0);
+    let g;
+    if (b.flag) g = { w: stand.w, p: stand.p, r: mine.state === 'home' ? 0 : 0.6 }; // home; wait there if ours is away
+    else if (hunt) g = { w: mine.w, p: mine.p, r: 0, chase: mine.carrier };
+    else if (b.role === 'defend') g = { w: stand.w, p: stand.p, r: GUARD_R };
+    else if (theirs.state === 'carried') g = { w: theirs.w, p: theirs.p, r: 1 }; // escort our carrier
+    else g = { w: theirs.w, p: theirs.p, r: 0 };
+    if (g.chase) b.prefer = { id: g.chase, until: now + 1000 };
+    if (g.w !== b.w) {
+      if (b.trip?.why !== 'ctf' || b.trip.to !== g.w) b.trip = { to: g.w, why: 'ctf', until: now + TRIP_MS };
+      return null;
+    }
+    if (b.trip) b.trip = b.nav = null;
+    if (!g.p || W.sp.dist(here, g.p) < (g.r + 0.05) * sc) return null;
+    if (!b.pnav || b.pnav.w !== b.w || b.pnav.tile !== tileAt(W.sp, W.tiling, g.p)) b.pnav = navToPoint(W, g.p);
+    b.pnav.target = g.p;
+    return pointNav(W, b, b.pnav, dt);
   }
 
   // ---- travel between worlds
@@ -598,7 +656,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   // ring), or null. Also starts a roam when idle in a world without humans.
   function tripPoint(b, W, tgt, dt) {
     const now = Date.now();
-    if (!b.trip && !tgt && !b.goal && !hum[b.w] && Object.keys(hum).length) {
+    if (!b.trip && !tgt && !b.goal && !hum[b.w] && Object.keys(hum).length && !capture()) {
       if ((b.idleT = (b.idleT || 0) + dt) > ROAM) {
         // weighted towards portals with humans that way round the ring
         const ports = W.layout.portals.filter((q) => !(b.back?.slot === q.slot && b.back.until > now));
@@ -613,8 +671,8 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     if (!t) return (b.nav = null);
     if (t.to === b.w || t.until < now) { b.trip = b.nav = null; return null; }
     const slot = slotToward(b.w, t.to);
-    // no straight back through the portal we came out of (ping-pong), unless chasing
-    if (t.why !== 'chase' && b.back?.slot === slot && b.back.until > now) return (b.nav = null);
+    // no straight back through the portal we came out of (ping-pong), unless chasing (or CTF)
+    if (t.why !== 'chase' && t.why !== 'ctf' && b.back?.slot === slot && b.back.until > now) return (b.nav = null);
     if (!b.nav || b.nav.w !== b.w || b.nav.slot !== slot) b.nav = navTo(W, slot);
     const g = navPoint(W, b, b.nav, dt);
     if (!g) { stats.gaveUp++; b.trip = b.nav = null; b.tripCD = now + 6000; }
@@ -626,7 +684,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const now = Date.now(), from = W.key, t = b.trip;
     b.w = h.dest; b.M = h.M; b.m = Array.from(h.M);
     b.hopAt = now; // announcer: "non-euclidean" kills
-    b.tgt = b.seenP = b.track = b.est = b.goal = b.ignore = b.nav = null;
+    b.tgt = b.seenP = b.track = b.est = b.goal = b.ignore = b.nav = b.pnav = null;
     b.seen = b.onT = b.losT = 0;
     b.exitT = 0.5;
     b.back = { slot: worlds[b.w].layout.portals.find((q) => q.dest === from).slot, until: now + BACK_MS };
@@ -693,6 +751,14 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       b.dead = true;
       b.wep = 'mg';
       b.respawnT = RESPAWN;
+      if (capture()) b.trip = b.nav = b.pnav = null;
+      // teams: a side two or more up gives a dead bot to the other
+      if (b.team && teams()) {
+        const n = { red: 0, blue: 0 };
+        for (const p of players.values()) if (n[p.team] !== undefined) n[p.team]++;
+        const o = b.team === 'red' ? 'blue' : 'red';
+        if (n[b.team] - n[o] >= 2) b.team = o;
+      }
     },
   };
 }

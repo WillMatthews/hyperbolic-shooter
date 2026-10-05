@@ -4,7 +4,8 @@
 // checks against each victim rewound to the shooter's render time. The server
 // keeps score and inventories, runs the bots (bots.js) and items (pickups.js) and
 // relays a timestamped snapshot of everything at 30 Hz. The lobby and the match
-// flow (countdown, limits, intermission, spectators) live in match.js.
+// flow (countdown, limits, intermission, spectators) live in match.js, the
+// CTF flags in ctf.js.
 
 import http from 'node:http';
 import os from 'node:os';
@@ -22,7 +23,8 @@ import { createAnnouncer } from './announcer.js';
 import { createBarrels } from './barrels.js';
 import { createMatch, tally } from './match.js';
 import { pickSpawn } from './spawns.js';
-import { kitFor, INF_AMMO } from './public/modes.js';
+import { kitFor, INF_AMMO, TEAM } from './public/modes.js';
+import { createCtf } from './ctf.js';
 
 const PORT = +process.env.PORT || 8080;
 const ROOT = fileURLToPath(new URL('./public/', import.meta.url));
@@ -102,15 +104,21 @@ function claimBullet(bid) {
 
 // ---------------------------------------------------------------- combat
 
-// a kill-feed line with both names in their colours
-const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kind: a ? 'frag' : 'suicide', kill: { a: a && { name: a.name, color: a.color }, v: { name: v.name, color: v.color }, wep } });
+// a kill-feed line with both names in their colours (team colours in team modes)
+const shown = (p) => (p.team && match.teams() ? TEAM[p.team].color : p.color);
+const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kind: a ? 'frag' : 'suicide', kill: { a: a && { name: a.name, color: shown(a) }, v: { name: v.name, color: shown(v) }, wep } });
+
+// Teams: are a and v on the same side, and is v then out of a's reach (friendly fire off)?
+const mates = (a, v) => !!(a && v && a !== v && a.team && a.team === v.team && match.teams());
+const shielded = (a, v) => mates(a, v) && !match.settings.friendlyFire;
 
 // info: what the shot knew, for the announcer (head, far, K, ported)
 function damage(victim, dmg, attacker, wep, info) {
   if (dmg <= 0 || victim.hp <= 0 || victim.dead || !match.live() || !players.has(victim.id)) return;
-  const rules = match.rules();
+  if (shielded(attacker, victim)) return; // no friendly fire: no damage, no credit
+  const rules = match.rules(), mate = mates(attacker, victim);
   if (rules.only && wep !== rules.only && wep !== 'barrel') return; // instagib: rails, and barrels the rails set off
-  if (wep === 'rl' && attacker && attacker !== victim && Date.now() - (attacker.rlHitT || 0) > 100) { attacker.rlHitT = Date.now(); tally(attacker, 'rl', 0, 1); }
+  if (wep === 'rl' && attacker && attacker !== victim && !mate && Date.now() - (attacker.rlHitT || 0) > 100) { attacker.rlHitT = Date.now(); tally(attacker, 'rl', 0, 1); }
   if (rules.oneHit && attacker && attacker !== victim) victim.hp = 0;
   else victim.hp -= absorb(victim, dmg); // armour first
   if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', id: victim.id, kill: victim.hp <= 0, dmg: Math.round(dmg) });
@@ -120,16 +128,20 @@ function damage(victim, dmg, attacker, wep, info) {
   Object.assign(victim, kitFor(match.settings), { invDirty: true }); // respawn with the mode's loadout
   victim.diedAt = Date.now();
   if (!victim.bot) victim.dead = true; // until its client says so
+  ctf.died(victim); // a carrier drops the flag where they fell
   if (victim.bot) bots.died(victim);
   if (attacker === victim) {
     victim.score -= 1; // Q3: a frag is a point, a suicide costs one
     killFeed(victim.w.startsWith('S') ? `${victim.name} was shot in the back by their own ${wep} — the universe is round` : `${victim.name} fragged themselves`, null, victim, wep);
+  } else if (mate) {
+    attacker.score -= 1; // a teamkill (friendly fire on) costs a point, like a suicide
+    killFeed(`${attacker.name} fragged teammate ${victim.name}`, attacker, victim, wep);
   } else if (attacker) {
     attacker.score += 1;
     attacker.kills = (attacker.kills || 0) + 1;
     killFeed(`${attacker.name} ▸ ${victim.name}${wep === 'barrel' ? ' (barrel)' : ''}`, attacker, victim, wep);
   }
-  announcer.kill(attacker, victim, wep, info);
+  announcer.kill(mate ? null : attacker, victim, wep, info);
   send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'the void', wep });
   match.frag(attacker, victim);
 }
@@ -152,6 +164,7 @@ function onNpcHit(shooter, msg) {
 
 // Tell a victim where server-resolved damage came from, then apply it.
 function hurt(victim, dmg, attacker, wep, from, info) {
+  if (shielded(attacker, victim)) return;
   send(victim.ws, { t: 'hurt', by: attacker?.id ?? null, wep, dmg, w: victim.w, p: from && Array.from(from, r6) });
   damage(victim, dmg, attacker, wep, info);
 }
@@ -213,6 +226,7 @@ function onFire(shooter, msg) {
     const v = players.get(h?.id), dmg = +h?.dmg;
     const mine = segs.flat().filter((g) => g.w === v?.w);
     if (!v || v === shooter || v.dead || !mine.length || (v.protUntil || 0) > now) { bad('victim'); continue; }
+    if (shielded(shooter, v)) { bad('team'); continue; }
     if (!(dmg > 0) || dmg > wep.dmg + 1e-6) { bad('dmg'); continue; }
     const s = sample(v.hist || [], rt, geo);
     if (!s?.M || s.dead || s.w !== v.w) { bad('history'); continue; }
@@ -264,28 +278,33 @@ function barrelClaims(shooter, msg, wep, segs, claims) {
 const barrels = createBarrels({ worlds, players, broadcast, damage });
 
 const pickups = createPickups(worlds);
+const ctf = createCtf({ worlds, players, broadcast, feed: (text) => feed(text, 'spree'), captured: (team) => match.capture(team) });
+// spawns gather round the team's flag stand in its base world (CTF)
+const anchor = (p, w) => { const s = p?.team && ctf.on && ctf.stand(p.team); return s && s.w === w ? s.p : null; };
 const bots = createBots({
   worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId: () => nextId++, colors: COLORS,
   count: (n) => match.botCount(n), live: () => match.live(), kit: () => kitFor(match.settings),
+  teams: () => match.teams(), teamFor: () => match.teamFor(), home: (b) => match.home(b), anchor, ctf,
 });
 
 // A client enters the match in world w (frozen until `until`, the countdown's end),
 // at a spawn point picked here (spawns.js) so the next spawn already avoids it.
 function spawn(c, w, until = 0) {
-  const M = pickSpawn(worlds[w], players, c);
+  const M = pickSpawn(worlds[w], players, c, anchor(c, w));
   Object.assign(c, { w, m: Array.from(M), pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, diedAt: 0, hist: [],
-    protUntil: Math.max(until, Date.now()) + SPAWN_PROT, acc: {}, spree: 0, best: 0, guns: {}, rockets: null, ...kitFor(match.settings), invDirty: true, role: 'player' });
+    protUntil: Math.max(until, Date.now()) + SPAWN_PROT, acc: {}, spree: 0, best: 0, caps: 0, flag: null, guns: {}, rockets: null, ...kitFor(match.settings), invDirty: true, role: 'player' });
   players.set(c.id, c);
-  send(c.ws, { t: 'spawn', w, m: lean(M), settings: match.settings });
+  send(c.ws, { t: 'spawn', w, m: lean(M), settings: match.settings, team: c.team || null });
 }
 // ...and leaves it (to spectate, back to the lobby, or gone)
 function unspawn(c, quiet) {
+  ctf.died(c);
   players.delete(c.id);
   announcer.leave(c);
   broadcast({ t: 'leave', id: c.id });
   if (!quiet) feed(`${c.name} left the match`);
 }
-const match = createMatch({ clients, players, colors: COLORS, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels });
+const match = createMatch({ clients, players, colors: COLORS, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels, ctf });
 
 // The inventory goes to its owner only (the snapshot stays lean). Clients
 // predict their own ammo use, so this is sent on pickups, damage to armour,
@@ -298,19 +317,21 @@ function tick(dt) {
   match.tick();
   bots.tick(dt);
   barrels.tick();
+  if (match.live()) ctf.tick();
   if (!players.size) return;
   const only = match.rules().only;
   if (only) for (const p of players.values()) p.ammo[only] = INF_AMMO;
   pickups.decay(players, dt);
   for (const p of players.values()) if (p.invDirty) { p.invDirty = false; sendInv(p); }
-  const ts = Date.now();
+  const ts = Date.now(), teams = match.teams();
   for (const p of players.values()) record(p, ts);
   broadcast({
     t: 'snap',
     ts,
-    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m && lean(p.m), pitch: r6(p.pitch), y: r6(p.y), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead, ...(p.crouch && { c: 1 }) })),
+    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m && lean(p.m), pitch: r6(p.pitch), y: r6(p.y), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead, ...(p.crouch && { c: 1 }), ...(teams && p.team && { tm: p.team }) })),
     k: pickups.snapshot(),
     bd: barrels.snapshot(),
+    ...(teams && { tsc: [match.teamScore.red, match.teamScore.blue], fg: ctf.snapshot() }),
   });
 }
 setInterval(() => tick(TICK), TICK * 1000);
@@ -338,10 +359,11 @@ const server = http.createServer(async (req, res) => {
     }))));
     return;
   }
-  if (url.pathname === '/sfx/announcer-custom/') {
-    // the user's own announcer clips (gitignored folder): the client prefers these over the generated mp3s
+  if (url.pathname === '/sfx/announcer-custom/' || url.pathname === '/sfx/announcer/') {
+    // the user's own announcer clips (gitignored folder), which the client prefers, and the generated
+    // mp3s (listed so the client only fetches clips that exist: newer keys fall back to text)
     let files = [];
-    try { files = (await readdir(join(ROOT, 'sfx/announcer-custom'))).filter((f) => /\.(wav|mp3|ogg)$/i.test(f)); } catch { /* none */ }
+    try { files = (await readdir(join(ROOT, url.pathname.slice(1)))).filter((f) => /\.(wav|mp3|ogg)$/i.test(f)); } catch { /* none */ }
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-cache' });
     return void res.end(JSON.stringify(files));
   }
@@ -405,9 +427,11 @@ wss.on('connection', (ws) => {
       case 'respawn': {
         // the dead client asks where to come back; it stays dead until it reports alive
         if (!me.dead || Date.now() - (me.diedAt || 0) < 300) break;
-        const M = pickSpawn(worlds[me.w], players, me);
+        const w = match.home(me) || me.w; // CTF: back at the base
+        const M = pickSpawn(worlds[w], players, me, anchor(me, w));
+        if (w !== me.w) { me.w = w; me.hopAt = 0; }
         me.m = Array.from(M); me.y = 0;
-        send(ws, { t: 'spawn', w: me.w, m: lean(M), re: true });
+        send(ws, { t: 'spawn', w, m: lean(M), re: true });
         break;
       }
       case 'world':
