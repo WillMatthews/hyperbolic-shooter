@@ -1,8 +1,8 @@
 import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
-import { ARSENAL, ITEMS, newKit, useful } from './shared.js';
+import { ARSENAL, ITEMS, newKit, useful, propSig } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { clearFx, gibs } from './fx.js';
-import { getWorld } from './world.js';
+import { getWorld, builtWorlds } from './world.js';
 import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
 import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil, onInventory, itemGun } from './weapons.js';
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
@@ -89,7 +89,7 @@ function hurt(by, wep, amount, from) {
   flash(amount);
   sfx('hurt');
   const r = remotes.get(by);
-  const src = wep !== 'rl' && r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : from;
+  const src = wep !== 'rl' && wep !== 'barrel' && r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : from;
   if (src) hud.hurtFrom(me.w, src);
 }
 // My shot hit player `id` for dmg at world point p (in my world): marker, beep
@@ -126,6 +126,8 @@ function onMsg(msg) {
   switch (msg.t) {
     case 'welcome':
       myId = msg.id; myColor = msg.color;
+      for (const v of builtWorlds()) // generation must match the server's (barrels go by id)
+        if (msg.props?.[v.key] && propSig(v.L.props) !== msg.props[v.key]) console.warn(`hypo: props in ${v.key} differ from the server's`);
       joined();
       break;
     case 'snap': {
@@ -144,6 +146,7 @@ function onMsg(msg) {
         if (!r.w) interpolate(r, msg.ts);
       }
       for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
+      syncBarrels(msg.bd || {});
       const had = pickups[me.w];
       pickups = msg.k || {};
       had?.forEach((up, i) => up && pickups[me.w]?.[i] === false && hear(itemSound(view.L.pickups[i].kind), me.w, pos(view.L.pickups[i].M), 0.7));
@@ -158,6 +161,7 @@ function onMsg(msg) {
     }
     case 'boom':
     case 'fire':
+    case 'barrel':
       onWeaponMsg(msg);
       break;
     case 'gone':
@@ -213,6 +217,22 @@ function onMsg(msg) {
     }
   }
 }
+
+// Barrels the server says are down (snapshot bd: {world: [ids]}); one coming
+// back pops up out of the floor with a puff.
+function syncBarrels(bd) {
+  const now = performance.now();
+  for (const v of builtWorlds()) {
+    const dead = new Set(bd[v.key] || []);
+    for (const P of v.L.props) {
+      if (P.kind !== 'barrel') continue;
+      const d = dead.has(P.id);
+      if (P.dead && !d) { P.popAt = now; puffAt(v, P); }
+      P.dead = d;
+    }
+  }
+}
+const puffAt = (v, P) => gibs(v.key, P.M, [1, 0.85, 0.4], 0.02 * v.W.scale, 0);
 
 // ---------------------------------------------------------------- input
 
@@ -340,7 +360,7 @@ function update(dt) {
   updateWeapons(dt);
   const sp = view.sp, d = view.dim;
   sp.planeFix(me.M);
-  feet(me.w === w0 && !me.dead ? sp.dist(p0, pos(me.M)) / view.W.scale : 0, me.y, me.vy);
+  feet(me.w === w0 && !me.dead ? sp.dist(p0, pos(me.M)) / view.W.scale : 0, me.ground ? 0 : Math.max(me.y, 1e-6), me.vy);
 
   clock.tick(dt);
   const rt = clock.renderTime();
@@ -447,6 +467,17 @@ function drawMinimap() {
     }
   }
   mm.stroke();
+  // props: faint footprints (decks brighter), barrels as small red dots
+  for (const P of view.L.props) {
+    if (P.dead || sp.dist(P.outline[0], here) > W.mapR) continue;
+    const q = P.outline.map(toS);
+    if (q.some((x) => !x)) continue;
+    if (P.kind === 'barrel') { mm.fillStyle = 'rgba(255,90,60,0.55)'; mm.beginPath(); mm.arc(q[0][0], q[0][1], 1.6, 0, 7); mm.fill(); continue; }
+    mm.fillStyle = P.kind === 'platform' || P.kind === 'bridge' || P.kind === 'ramp' ? 'rgba(255,244,220,0.3)' : 'rgba(255,244,220,0.16)';
+    mm.beginPath();
+    q.forEach(([x, y], i) => (i ? mm.lineTo(x, y) : mm.moveTo(x, y)));
+    mm.fill();
+  }
   minimapPortals(mm, view, toS);
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
   for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) { const q = toS(pos(s.M)); if (q) hud.itemIcon(mm, q, s.kind); }

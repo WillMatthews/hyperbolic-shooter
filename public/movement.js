@@ -7,9 +7,12 @@
 // geodesic, so the local coordinates of a coasting velocity never change.
 // Turning rotates the frame, so the velocity's local coordinates counter-rotate
 // (sync): velocity belongs to the world, not the camera. Vertical motion is
-// me.y / me.vy above the floor, as before.
+// me.y / me.vy above the floor; the ground under the player is the floor or
+// the highest prop top within a step (geom.js propSpan): crates, platforms,
+// ramps, bridges. Walking off an edge falls; walking into a prop's side slides.
+// me.ground says whether the player stood on something after the last step.
 
-import { ORIGIN, mul, pos, walkable } from './geom.js';
+import { ORIGIN, mul, pos, walkable, propSpan, STEP_UP, PLAYER_TALL } from './geom.js';
 import { QU, PAD } from './shared.js';
 import { hop, blocked } from './portalgeo.js';
 
@@ -22,7 +25,7 @@ const SKIN = 0.002;  // stand-off from a wall after a clip (player units)
 const DIRS = Array.from({ length: 16 }, (_, i) => [Math.cos((i * Math.PI) / 8), Math.sin((i * Math.PI) / 8)]);
 
 const stepTo = (sp, M, dx, dz) => sp.planeFix(mul(M, sp.transl([dx, 0, dz])));
-const free = (view, M) => walkable(view.sp, view.T, pos(M), view.W.scale) && !blocked(view, pos(M));
+const free = (view, M, y) => walkable(view.sp, view.T, pos(M), view.W.scale, y) && !blocked(view, pos(M));
 
 // Re-express the velocity in the current frame. If the frame only turned since
 // the last step (mouse, arrow keys), rotate the velocity the other way; if it
@@ -60,11 +63,11 @@ function accelerate(me, wx, wz, wishspeed, accel, dt) {
 }
 
 // Unit vector (local x, z) pointing away from scenery near frame M, or null if boxed in.
-function wallNormal(view, M) {
+function wallNormal(view, M, y) {
   const sp = view.sp, r = PROBE * view.W.scale;
   let nx = 0, nz = 0, hits = 0;
   for (const [c, s] of DIRS)
-    if (!free(view, stepTo(sp, M, c * r, s * r))) { nx -= c; nz -= s; hits++; }
+    if (!free(view, stepTo(sp, M, c * r, s * r), y)) { nx -= c; nz -= s; hits++; }
   const n = Math.hypot(nx, nz);
   if (hits === DIRS.length || n < 1e-6) return null;
   return [nx / n, nz / n];
@@ -73,31 +76,38 @@ function wallNormal(view, M) {
 // Move along the velocity for dt in substeps. On contact: advance to the wall
 // (bisection), clip the velocity against the estimated wall normal and spend
 // the remaining time sliding (PM_SlideMove, with a probed normal instead of a trace).
+// A grounded player follows the ground each substep: up steps and ramps, down
+// ramps, and off the edge of anything taller than a step.
 function slide(view, me, dt) {
   const sp = view.sp, sc = view.W.scale;
   let left = dt, bumps = 0;
+  const follow = () => {
+    if (!me.ground) return;
+    const g = propSpan(sp, view.T, pos(me.M), me.y, sc).g;
+    if (g >= me.y - STEP_UP * sc) me.y = g; else me.ground = false;
+  };
   // already inside scenery (e.g. a portal exit overlapping a pillar): move freely to get out
-  if (!free(view, me.M)) { me.M = stepTo(sp, me.M, me.vx * dt, me.vz * dt); return; }
+  if (!free(view, me.M, me.y)) { me.M = stepTo(sp, me.M, me.vx * dt, me.vz * dt); follow(); return; }
   while (left > 1e-7) {
     const speed = Math.hypot(me.vx, me.vz);
     if (speed < 1e-9) return;
     const h = Math.min(left, (STEP * sc) / speed);
     const N = stepTo(sp, me.M, me.vx * h, me.vz * h);
-    if (free(view, N)) { me.M = N; left -= h; continue; }
+    if (free(view, N, me.y)) { me.M = N; left -= h; follow(); continue; }
     let lo = 0, hi = 1;
     for (let i = 0; i < 6; i++) {
       const f = (lo + hi) / 2;
-      if (free(view, stepTo(sp, me.M, me.vx * h * f, me.vz * h * f))) lo = f; else hi = f;
+      if (free(view, stepTo(sp, me.M, me.vx * h * f, me.vz * h * f), me.y)) lo = f; else hi = f;
     }
-    if (lo > 0) me.M = stepTo(sp, me.M, me.vx * h * lo, me.vz * h * lo);
+    if (lo > 0) { me.M = stepTo(sp, me.M, me.vx * h * lo, me.vz * h * lo); follow(); }
     left -= h * lo;
-    const n = bumps++ < BUMPS && wallNormal(view, me.M);
+    const n = bumps++ < BUMPS && wallNormal(view, me.M, me.y);
     if (!n) { me.vx = me.vz = 0; return; }
     const into = me.vx * n[0] + me.vz * n[1];
     if (into < 0) { me.vx -= n[0] * into * 1.001; me.vz -= n[1] * into * 1.001; }
     // stand off the wall a hair so the slide isn't re-blocked by the contact itself
     const off = stepTo(sp, me.M, n[0] * SKIN * sc, n[1] * SKIN * sc);
-    if (free(view, off)) me.M = off;
+    if (free(view, off, me.y)) me.M = off;
   }
 }
 
@@ -114,7 +124,9 @@ export function pmove(view, me, dt, cmd) {
   sync(view, me);
   const sp = view.sp, sc = view.W.scale, d = view.dim, u = QU * sc;
   const ev = { hop: null, pad: false, jump: false };
-  let ground = me.y <= 0 && me.vy <= 0;
+  const span = propSpan(sp, view.T, pos(me.M), me.y, sc);
+  let ground = me.y <= span.g + 1e-6 && me.vy <= 0;
+  if (ground) me.y = span.g;
 
   const pad = ground && padAt(view, me);
   if (pad) {
@@ -134,13 +146,16 @@ export function pmove(view, me, dt, cmd) {
   if (ground) friction(me, dt, u);
   if (wl) accelerate(me, wx, wz, d.speed, ground ? PM.accel : PM.airaccel, dt);
 
-  if (!ground || me.y > 0) {
+  if (!ground) {
     // exact for constant gravity, so jump height is v²/2g at any frame rate
     const v0 = me.vy;
     me.vy -= d.grav * dt;
     me.y += ((v0 + me.vy) / 2) * dt;
-    if (me.y <= 0) { me.y = 0; me.vy = 0; }
+    const head = PLAYER_TALL * sc;
+    if (me.vy > 0 && me.y + head > span.ceil) { me.y = Math.max(span.g, span.ceil - head); me.vy = 0; } // bonk
+    if (me.y <= span.g) { me.y = span.g; me.vy = 0; ground = true; }
   }
+  me.ground = ground && me.vy <= 0;
 
   const from = pos(me.M);
   slide(view, me, dt);
