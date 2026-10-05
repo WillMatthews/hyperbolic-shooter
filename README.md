@@ -56,9 +56,14 @@ You spawn Quake 3 style with the **machinegun and 100 bullets**, nothing else; e
 
 ## Controls
 
-`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`5` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
+`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`5` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `N` FPS / net readout · `Esc` menu.
 
-The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, default 100°, master volume), saved in your browser, and each world card shows who is playing there right now.
+The menu has a **settings** panel, saved in your browser (localStorage), and each world card shows who is playing there right now:
+
+- mouse sensitivity, field of view (60–120°, default 100°), master volume, damage numbers, announcer;
+- **kill feed**: *full* (frags, suicides, spree lines, match notes, chat), *frags only* (frags, suicides, spree lines) or *off*;
+- **FPS / net readout** (also `N`): a corner box with rAF frames per second, 95th-percentile frame time, ping (last round trip, min of recent ones in brackets), snapshot arrival jitter, snapshots per second and late snapshots (WebSocket is TCP, so a stall shows as *late* rather than lost), plus a frame-time sparkline;
+- **crosshair** (`public/crosshair.js`): style (cross, dot, circle, cross + dot, T), size, thickness, gap, colour (presets or a custom picker), outline, opacity, with a live preview that also shows the hit and kill markers.
 
 Dead (after the death cam) or spectating: click / `Space` next player, `V` free-fly (`WASD`, `E`/`Q` up/down, `Shift` faster), `F` eye / chase cam.
 
@@ -105,7 +110,9 @@ The match (`match.js`) runs **lobby → countdown → live → intermission → 
 ## HUD and feedback
 
 - **Sky**: a gradient from the world's ground colour through the horizon (the fog colour, so distant geometry melts into it) to the zenith, oriented by the true floor normal at your eye, so in hyperbolic space the horizon tilts exactly as the floor does. Hyperbolic skies have faint stars, anchored to the world (radially transported frame) rather than the screen. Portal openings show the destination's sky.
-- **Hit markers**: a white X when your shot lands (the server confirms player hits with `hc`), red and larger on a kill. The crosshair blooms when you fire.
+- **Hit markers**: an X when your shot lands (the server confirms player hits with `hc`), larger on a kill. Its colour contrasts with your crosshair: the complementary hue (cyan for a white or grey crosshair), and red on a kill unless the crosshair or hit colour is already red (then gold). The crosshair blooms when you fire.
+- **Kill feed**: top right, newest on top, at most 5 lines, each fading out after 5 s: *killer* ▸ weapon icon ▸ *victim* in their colours, suicides (icon, victim, "suicide"), and the announcer's spree lines. Bots joining or leaving aren't announced; humans joining or leaving the server show in the lobby chat.
+- **Spawns** (`spawns.js`, server side): the server picks every spawn point, for humans (`{t:'respawn'}` → `{t:'spawn', w, m, re: true}`; a client that hears nothing in 1 s picks its own) and bots. Q3 style: spawn tiles are ranked by distance to the nearest living enemy in that world and one of the farthest few (3, or the farthest 10 %) is chosen at random; a tile an enemy within 3 units can see (sight line sampled with `solidAt`) is skipped while there are others. You face the arena centre if that way is open for 1.5 units (or up to the centre), otherwise the open direction nearest to it, never a wall within 1 unit.
 - **Damage direction**: a red arc round the crosshair points at whoever hurt you (or the blast) and fades over a second.
 - **Death effect** (`fx.gibs`): a flash and puff of the player's colour, white-hot sparks and a few small glowing gibs that arc under gravity along the floor normal, skid and fade.
 - **Death cam**: when fragged you see "FRAGGED BY *name* — *weapon*" for 2.5 s from above and behind where you fell, turned towards your killer if they are in the same world. You are hidden from others (`dead` in your state) and get one second of spawn protection afterwards (cyan tint).
@@ -137,7 +144,7 @@ The client (`public/announcer.js`) plays one clip at a time through the master v
 
 - `public/geom.js` — shared math (client + server). Points are 4-vectors, isometries 4×4 matrices: hyperboloid model (K=−1), homogeneous coords (K=0), unit 3-sphere (K=+1). Builds the floor tiling by BFS over edge half-turns.
 - `public/weapons.js` — the arsenal: switching, hitscan tracing, rockets/splash, the first-person view models (walk bob, mouse sway) and the weapon bar. `public/fx.js` — transient weapon effects (tracers, rails, lightning, sparks, smoke, flashes).
-- `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings. `public/lobby.js` — lobby, match HUD (clock, lead, countdown) and intermission screen. `public/spectate.js` — follow and free-fly cameras. `public/modes.js` — match settings and modes (shared).
+- `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings. `public/crosshair.js` — crosshair settings, drawing and hit-marker colours. `public/netgraph.js` — FPS / net readout. `spawns.js` — server-side spawn selection. `public/lobby.js` — lobby, match HUD (clock, lead, countdown) and intermission screen. `public/spectate.js` — follow and free-fly cameras. `public/modes.js` — match settings and modes (shared).
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
 - `bots.js` — server-side bots (see below). `pickups.js` — item availability, what an item gives, armour absorption, decay. `announcer.js` — kill streaks and announcer events. `match.js` — lobby, host, match phases, limits, accuracy.
 - `server.js` — static files + WebSocket rooms. Clients own their movement, victims report projectile hits (first report per bullet wins), hitscan hits are claimed by the shooter and checked with lag compensation; the server runs bots and score at 30 Hz.

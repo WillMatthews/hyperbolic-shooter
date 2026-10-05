@@ -32,9 +32,11 @@
   @keyframes lowhp { 50% { box-shadow: 0 0 18px #ff2a2aaa; background: rgba(90, 10, 16, 0.8); } }
   #minimap { top: 12px; right: 12px; width: 190px; height: 190px; }
   #feed { top: 214px; right: 16px; text-align: right; font-size: 13px; max-width: calc(100vw - 32px); }
-  #feed div { margin-bottom: 4px; padding: 2px 8px; border-radius: 4px; background: rgba(15, 8, 25, 0.55); display: table; margin-left: auto; animation: fade 6s forwards; }
+  #feed div { margin-bottom: 4px; padding: 2px 8px; border-radius: 4px; background: rgba(15, 8, 25, 0.55); display: table; margin-left: auto; animation: fade 5s forwards; }
   #feed div.note { color: var(--dim); background: none; }
-  #feed .wep { color: var(--dim); font-size: 11px; margin: 0 6px; padding: 0 5px; border: 1px solid #fff3; border-radius: 3px; }
+  #feed div.spree { color: #ffb020; background: rgba(40, 20, 5, 0.55); }
+  #feed div.self small { color: var(--dim); font-size: 11px; margin-left: 4px; }
+  #feed .wi { width: 28px; height: 12px; margin: 0 6px; vertical-align: -1px; filter: drop-shadow(0 0 1px #000); }
   @keyframes fade { 0%, 80% { opacity: 1 } 100% { opacity: 0 } }
   #death { left: 0; right: 0; top: 22%; text-align: center; display: none; padding: 14px 16px 12px; background: linear-gradient(90deg, transparent, rgba(12, 6, 20, 0.72) 25%, rgba(12, 6, 20, 0.72) 75%, transparent); }
   #death-title { font-size: 28px; letter-spacing: 0.14em; color: #ff5a5a; font-weight: bold; }
@@ -44,6 +46,15 @@
   @media (max-width: 1100px) { #stats { bottom: 64px; } }
   #flash { inset: 0; background: radial-gradient(transparent 40%, #ff2a2a); opacity: 0; transition: opacity 0.3s; }
   #speedo { left: 50%; top: calc(50% + 34px); transform: translateX(-50%); font-size: 13px; color: var(--ink); opacity: 0.85; display: none; }
+  #netgraph { top: 40px; left: 16px; display: none; font-size: 11px; line-height: 1.5; color: var(--dim); background: rgba(15, 8, 25, 0.55); border-radius: 6px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
+  #netgraph b { color: var(--ink); font-weight: normal; }
+  #ng-graph { display: block; width: 120px; height: 24px; margin-top: 2px; }
+  .xh { display: grid; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #fff2; }
+  .xh-head { font-size: 12px; color: var(--gold); letter-spacing: 0.08em; text-transform: uppercase; }
+  #xh-prev { width: 240px; max-width: 100%; height: 80px; border-radius: 6px; border: 1px solid #fff2; }
+  .xh-cols { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; justify-content: flex-end; }
+  .xh-cols .sw { width: 20px; height: 20px; }
+  #xh-color { width: 28px; height: 22px; padding: 0; border: 1px solid #fff3; background: none; border-radius: 4px; cursor: pointer; }
   #status { bottom: 18px; right: 16px; font-size: 12px; color: var(--dim); }
   #scores { left: 50%; top: 14%; transform: translateX(-50%); background: rgba(16, 9, 26, 0.86); border: 1px solid #fff2; padding: 14px 18px; border-radius: 10px; display: none; min-width: min(420px, calc(100vw - 32px)); }
   #scores table { width: 100%; border-collapse: collapse; }
@@ -137,6 +148,7 @@
   #lb-blurb { font-size: 12px; color: var(--dim); margin-top: 4px; }
   #lb-chat { height: 150px; overflow-y: auto; font-size: 13px; overflow-wrap: anywhere; }
   #lb-chat b { font-weight: normal; }
+  #lb-chat .sys { color: var(--dim); font-style: italic; }
   #lb-say { width: 100%; margin-top: 8px; background: #0006; border: 1px solid #fff3; color: var(--ink); font: inherit; font-size: 13px; padding: 6px 8px; border-radius: 6px; }
   #lb-banner { display: none; background: #ffc23d18; border: 1px solid #ffc23d55; border-radius: 8px; padding: 8px 12px; font-size: 14px; }
   #lb-banner b { color: var(--gold); }
@@ -200,6 +212,7 @@
 <div class="hud" id="death"><div id="death-title"></div><div id="death-sub"></div><div id="death-count"></div></div>
 <div class="hud" id="weapons"></div>
 <div class="hud" id="speedo"></div>
+<div class="hud" id="netgraph"><div id="ng-text"></div><canvas id="ng-graph" width="240" height="48"></canvas></div>
 <div class="hud" id="status">offline</div>
 <div class="hud" id="scores"></div>
 <div class="hud" id="flash"></div>
@@ -242,7 +255,7 @@
     <details class="opts"><summary>settings</summary><div id="settings"></div></details>
     <div id="keys">
       <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump (hold to bunny-hop) &nbsp; <kbd>1–5</kbd> <kbd>wheel</kbd> weapon &nbsp; <kbd>Q</kbd> last weapon &nbsp;
-      <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>`</kbd> speedometer &nbsp; <kbd>Esc</kbd> this menu<br>
+      <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>`</kbd> speedometer &nbsp; <kbd>N</kbd> FPS / net &nbsp; <kbd>Esc</kbd> this menu<br>
       Dead or spectating: <kbd>click</kbd> / <kbd>space</kbd> next player &nbsp; <kbd>V</kbd> free-fly &nbsp; <kbd>F</kbd> eye / chase cam<br>
       One match spans every world — walk through the glowing portals to change geometry. Share this page's URL with friends on your network to play together.
     </div>

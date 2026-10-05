@@ -8,7 +8,9 @@ import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg,
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
-import { initSettings, refreshMenu } from './menu.js';
+import { initSettings, refreshMenu, setSetting } from './menu.js';
+import { initCrosshair } from './crosshair.js';
+import * as netgraph from './netgraph.js';
 import * as lobby from './lobby.js';
 import { initSpectate, resetSpectate, updateSpectate, spectateCamera, cycle as specCycle, toggleFree, S as spec, hiddenId, label as specLabel, target as specTarget } from './spectate.js';
 import { applyRules, rulesOf, INF_AMMO } from './modes.js';
@@ -33,7 +35,7 @@ let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let pickups = {};                           // world key → [available, …] per layout item site
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
-const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1 };
+const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1, feed: 0, netgraph: 0 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
 const FOLLOW_T = 2.5;                       // s after the death cam, watching, before respawning anyway
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
@@ -41,6 +43,7 @@ let protT = 0;                              // spawn protection left
 let localHitT = 0;                          // last local hit marker (dedupes the server's 'hc')
 const clock = createClock();                // server clock estimate; remotes render at clock.renderTime()
 let hurtT = 0;                              // throttles feedback for server-resolved damage
+let askT = 0;                               // when I last asked the server for a respawn point
 
 
 function enterWorld(key, M) {
@@ -53,14 +56,16 @@ function enterWorld(key, M) {
   net({ t: 'world', w: key });
 }
 
-function newPlayer(key) {
+function newPlayer(key, M) {
   me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'mg', dead: false, deadT: 0, ...newKit() };
   bullets = []; clearFx();
-  enterWorld(key);
+  enterWorld(key, M);
 }
 
-function respawn() {
-  me.M = view.randomSpawn();
+// M: the spawn frame the server picked (spawns.js); a local random one if it never answers
+function respawn(M) {
+  me.M = M || view.randomSpawn();
+  askT = 0;
   me.y = 0; me.vy = 0; me.pitch = 0;
   me.dead = false; death = null;
   resetSpectate();
@@ -68,6 +73,13 @@ function respawn() {
   hud.hideDeath();
   hud.clearHurts();
 }
+
+function askRespawn() {
+  const now = performance.now();
+  if (!ws || ws.readyState !== 1 || (askT && now - askT > 1000)) return respawn();
+  if (!askT) { askT = now; net({ t: 'respawn' }); }
+}
+const frameOf = (m) => m && view.sp.planeFix(Float64Array.from(m));
 
 // Killed: freeze, explode, and hand the camera to the death cam for DEATH_T.
 function die(msg) {
@@ -143,19 +155,21 @@ function onMsg(msg) {
       break;
     }
     case 'spawn':
+      if (msg.re) { if (me?.dead && !me.spec && msg.w === me.w) respawn(frameOf(msg.m)); break; }
       applyRules(msg.settings);
-      play(msg.w);
+      play(msg.w, msg.m);
       break;
     case 'spectate':
       spectate();
       break;
     case 'chat':
       lobby.onChat(msg);
-      if (me) hud.addFeed({ text: `${msg.name}: ${msg.text}` });
+      if (me && !msg.sys) hud.addFeed({ text: `${msg.name}: ${msg.text}`, kind: 'chat' });
       break;
     case 'snap': {
       // spatial state goes into a per-player buffer, rendered interpolated (see interpolate())
       clock.onSnap(msg.ts);
+      netgraph.snap();
       const seen = new Set();
       for (const p of msg.p) {
         if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.kills = p.kills || 0; me.deaths = p.deaths; continue; }
@@ -193,6 +207,7 @@ function onMsg(msg) {
       break;
     case 'pong':
       clock.onPong(msg.c, msg.ts);
+      netgraph.pong(performance.now() - msg.c);
       break;
     case 'hurt': {
       // damage the server resolved (bot hitscan, lag-compensated claims): feedback only, hp comes in the snapshot
@@ -247,6 +262,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'Tab') e.preventDefault();
   if (document.activeElement?.tagName === 'INPUT') return;
   if (e.code === 'Backquote' && !e.repeat) hud.toggleSpeedo();
+  if (e.code === 'KeyN' && !e.repeat) setSetting('netgraph', settings.netgraph ? 0 : 1);
   if (me && playing && !e.repeat && (me.spec || (me.dead && me.deadT <= 0))) {
     if (e.code === 'Space') specCycle(1, !me.spec);
     if (me.spec && e.code === 'KeyV') toggleFree();
@@ -259,7 +275,7 @@ addEventListener('blur', () => { keys.clear(); firing = false; });
 canvas.addEventListener('mousedown', (e) => {
   if (e.button !== 0 || !playing || document.pointerLockElement !== canvas) return;
   if (me.spec) return void specCycle(1);
-  if (me.dead) { if (me.deadT <= 0) respawn(); return; }
+  if (me.dead) { if (me.deadT <= 0) askRespawn(); return; }
   if (lobby.frozen()) return;
   firing = true;
   if (me.fireT <= 0) fire();
@@ -369,7 +385,7 @@ function update(dt) {
     if (me.deadT <= 0) updateSpectate(dt, new Set(), true);
     const r = me.deadT <= 0 && specTarget(true);
     hud.deathCountdown(me.deadT, me.deadT <= 0 && `${r ? `watching ${r.name} · ` : ''}click to respawn (${Math.max(0, FOLLOW_T + me.deadT).toFixed(1)})`);
-    if (me.deadT <= -FOLLOW_T) respawn();
+    if (me.deadT <= -FOLLOW_T) askRespawn();
   } else {
     move(dt);
     if (playing && firing && me.fireT <= 0 && !lobby.frozen()) fire();
@@ -571,9 +587,9 @@ $('enter').onclick = enterLobby;
 $('name').addEventListener('keydown', (e) => { if (e.key === 'Enter') enterLobby(); });
 
 // The server put me in the match (countdown start, or joining one) in world w.
-function play(w) {
-  if (!me) newPlayer(w);
-  else { me.spec = false; if (me.w !== w) enterWorld(w); respawn(); }
+function play(w, m) {
+  if (!me) newPlayer(w, m && getWorld(w).sp.planeFix(Float64Array.from(m)));
+  else { me.spec = false; if (me.w !== w) enterWorld(w); respawn(frameOf(m)); }
   me.score = me.kills = me.deaths = 0;
   if (lobby.M.phase === 'live') joined(); // "Prepare… Fight!" for a late joiner
   resume();
@@ -633,6 +649,7 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
+  netgraph.frame(now, clock);
   if (me) { update(dt); render(); }
   requestAnimationFrame(frame);
 }
@@ -640,7 +657,8 @@ function frame(now) {
 if (!gl || !main) $('menu-error').textContent = 'This game needs WebGL2.';
 else {
   initAnnouncer(() => myId);
-  initSettings(settings, (s) => { setVolume(s.vol); setAnnouncer(s.announcer); });
+  initSettings(settings, (s) => { setVolume(s.vol); setAnnouncer(s.announcer); hud.setFeedMode(s.feed); netgraph.show(s.netgraph); });
+  initCrosshair();
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; },
