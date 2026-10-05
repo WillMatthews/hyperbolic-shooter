@@ -7,6 +7,13 @@ import { Space, ORIGIN, mul, pos, insideArena, tileAt, attachProps } from './geo
 // so run 320 qu/s, jump 270 qu/s, gravity 800 qu/s².
 export const QU = 1 / 165;
 export const PLAYER = { eye: 0.28, body: 0.15, hitR: 0.15, speed: 320 * QU, jump: 270 * QU, grav: 800 * QU, maxHp: 100 };
+// Head sphere centre above the feet, standing / crouched, and its radius (player units).
+export const HEAD = { stand: 0.26, crouch: 0.15, r: 0.075 };
+// Crouching: eye height, body-sphere centre and the top of the head (player
+// units), and the ground speed factor. The body sphere keeps radius hitR.
+export const CROUCH = { eye: 0.18, body: 0.085, top: HEAD.crouch + HEAD.r, speed: 0.45 };
+export const bodyY = (crouch) => (crouch ? CROUCH.body : PLAYER.body);
+export const headY = (crouch) => (crouch ? HEAD.crouch : HEAD.stand);
 
 // The Quake-style arsenal. Q3-like numbers, with 1 player unit ≈ 165 Quake
 // units. Hitscan weapons trace the view geodesic; ranges/speeds are player
@@ -14,14 +21,45 @@ export const PLAYER = { eye: 0.28, body: 0.15, hitR: 0.15, speed: 320 * QU, jump
 // hit to dmg.
 //   dmg: per hit (per pellet for sg, per 50 ms tick for lg, centre of blast for rl)
 //   rl.knock: blast impulse at the centre, player units/s (rocket jumps)
+//   spread: cone half-angle (rad) in euclidean space; spreadAt: the range
+//     (player units) at which the spread's footprint is matched in curved
+//     worlds (see spreadIn)
 export const ARSENAL = {
-  mg: { slot: 1, name: 'Machinegun', hitscan: true, cooldown: 0.1, dmg: 7, pellets: 1, spread: 0.025, range: 30 },
-  sg: { slot: 2, name: 'Shotgun', hitscan: true, cooldown: 1.0, dmg: 10, pellets: 11, spread: 0.09, range: 30 },
+  mg: { slot: 1, name: 'Machinegun', hitscan: true, cooldown: 0.1, dmg: 7, pellets: 1, spread: 0.02, spreadAt: 3, range: 30 },
+  sg: { slot: 2, name: 'Shotgun', hitscan: true, cooldown: 1.0, dmg: 10, pellets: 11, spread: 0.09, spreadAt: 1.5, range: 30 },
   rl: { slot: 3, name: 'Rocket Launcher', cooldown: 0.8, dmg: 100, speed: 5.5, life: 6, splash: 0.75, knock: 3.4 },
   lg: { slot: 4, name: 'Lightning Gun', hitscan: true, cooldown: 0.05, dmg: 8, pellets: 1, spread: 0, range: 4.6, beam: true },
   rg: { slot: 5, name: 'Railgun', hitscan: true, cooldown: 1.5, dmg: 100, pellets: 1, spread: 0, range: 30, pierce: true },
 };
 export const ARSENAL_ORDER = ['mg', 'sg', 'rl', 'lg', 'rg'];
+
+// Spread is a footprint, not an angle: in hyperbolic worlds the cone is
+// narrowed so that at spreadAt player units it is as wide as the euclidean
+// cone. Hyperbolic targets shrink exponentially with range (angular radius
+// asin(sinh r / sinh d)), so a fixed angle that is fine in E misses almost
+// everything at 4 units in H (tools/balance.mjs).
+export function spreadIn(wep, world) {
+  if (!wep.spread || !wep.spreadAt || !world?.K) return wep.spread || 0;
+  const R = wep.spreadAt * world.scale, o = R * Math.tan(wep.spread);
+  const a = Math.asin(Math.min(1, world.K < 0 ? Math.sinh(o) / Math.sinh(R) : Math.sin(o) / Math.sin(R)));
+  // never wider than in E (spherical targets look bigger anyway, and near the
+  // antipode the match blows up); a floor, so deep hyperbolic guns still scatter
+  return Math.max(wep.spread / 4, Math.min(wep.spread, a));
+}
+
+// Pellet directions [yaw, pitch] (rad) about the aim for one shot in `world`:
+// the shotgun a ring pattern (one on axis, the rest jittered round a cone),
+// anything else a uniform random disc. Shared by the client, bots and tools/balance.mjs.
+export function spreadOffsets(wep, rand = Math.random, world = null) {
+  const out = [], TAU = 2 * Math.PI, spread = spreadIn(wep, world);
+  for (let i = 0; i < (wep.pellets || 1); i++) {
+    let a = 0, r = 0;
+    if (wep.pellets > 1 && i > 0) { a = (TAU * (i - 1)) / (wep.pellets - 1) + rand() * 0.4; r = spread * (0.45 + 0.55 * rand()); }
+    else if (spread && wep.pellets === 1) { a = rand() * TAU; r = spread * Math.sqrt(rand()); }
+    out.push([r * Math.cos(a), r * Math.sin(a)]);
+  }
+  return out;
+}
 // Explosive barrels: hp, blast damage at the centre, splash radius (from the
 // victim's surface, like rockets), knockback, respawn (s), size (player units).
 export const BARREL = { hp: 40, dmg: 100, splash: 1.0, knock: 3.6, respawn: 30, r: 0.08, h: 0.22, chain: 0.15 };
@@ -301,7 +339,7 @@ export const ITEMS = {
   rl: { type: 'weapon', wep: 'rl', n: 10, respawn: 5 },
   lg: { type: 'weapon', wep: 'lg', n: 100, respawn: 5 },
   rg: { type: 'weapon', wep: 'rg', n: 10, respawn: 5 },
-  ammo_mg: { type: 'ammo', wep: 'mg', n: 50, respawn: 30 },
+  ammo_mg: { type: 'ammo', wep: 'mg', n: 100, respawn: 20 },
   ammo_sg: { type: 'ammo', wep: 'sg', n: 10, respawn: 30 },
   ammo_rl: { type: 'ammo', wep: 'rl', n: 5, respawn: 30 },
   ammo_lg: { type: 'ammo', wep: 'lg', n: 60, respawn: 30 },

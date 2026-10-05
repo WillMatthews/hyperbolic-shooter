@@ -16,7 +16,7 @@
 // move and shoot (live), and what they spawn with (kit).
 
 import { ORIGIN, mul, pos, solidAt, walkable, propNear, TOWER_H } from './public/geom.js';
-import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, useful } from './public/shared.js';
+import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, useful, spreadIn, bodyY } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
 import { pmove } from './public/movement.js';
 import { raySegments, blocked } from './public/portalgeo.js';
@@ -73,7 +73,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const s = W.layout.spawns, t = s[Math.floor(Math.random() * s.length)];
     return W.sp.planeFix(mul(t.M, W.sp.rot(0, 2, rand(0, 2 * Math.PI))));
   };
-  const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + PLAYER.body * W.W.scale);
+  const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + bodyY(p.crouch) * W.W.scale);
 
   // The level's numbers with ±12 % per-bot jitter, so a lobby isn't uniform.
   function skillOf() {
@@ -164,7 +164,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       const a = sk.lgWob + noise;
       ny = a * Math.sin(b.wob) + 0.3 * ny; np = a * 0.6 * Math.sin(b.wob * 1.37 + 1) + 0.3 * np;
     }
-    const sa = Math.random() * TAU, sr = (wep.spread || 0) * Math.sqrt(Math.random()); // the weapon's own cone
+    const sa = Math.random() * TAU, sr = spreadIn(wep, W.world) * Math.sqrt(Math.random()); // the weapon's own cone
     const F = mul(mul(E, sp.rot(0, 2, yaw + ny + sr * Math.cos(sa))), sp.rot(1, 2, pitch + np + sr * Math.sin(sa)));
     const B = sp.renorm(mul(F, sp.trans(2, -0.12 * sc)));
     stats.fired[key] += n;

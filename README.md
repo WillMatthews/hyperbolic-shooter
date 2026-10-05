@@ -21,7 +21,7 @@ Three rooms, one per geometry:
 
 | # | Weapon | Damage | What it does |
 |---|---|---|---|
-| 1 | **Machinegun** | 7 per bullet, 10/s | hitscan with a little spread; tracers, sparks and impact flashes |
+| 1 | **Machinegun** | 7 per bullet, 10/s | hitscan with a little spread (0.02 rad in E, tighter in hyperbolic worlds: see Balance); tracers, sparks and impact flashes |
 | 2 | **Shotgun** | 11 pellets × 10 | hitscan cone. In hyperbolic space the cone opens exponentially; in spherical space it re-focuses at the antipode |
 | 3 | **Rocket Launcher** | 100 at the centre | fast projectile with a smoke trail; splash falls off linearly from the body's surface over 0.75 units, with knockback on everyone in it, you included (rocket jumps; your own blast does half damage) |
 | 4 | **Lightning Gun** | 8 per 50 ms tick | continuous short-range beam (4.6 units) while held, drawn as a jittering bolt along the geodesic |
@@ -35,6 +35,37 @@ Hitscan rays stop at the floor (K ≤ 0), walls, towers, pillars and props (samp
 
 **Feedback**: a hit beep whose pitch rises with damage (played at once for your own hitscan, the server's `hc` is then skipped), a distinct kill sound, floating damage numbers that merge for rapid hits (toggle in settings), muzzle flashes, a view kick per weapon (the crosshair never moves), and the effects in `public/fx.js`: camera-facing soft ribbons and billboards built in camera space each pass, with additive glow plus a translucent copy so they read against bright scenery.
 
+**Hit feedback** (`public/marks.js`, its own overlay canvas above the crosshair, which it never redraws):
+
+- **Hit markers** coloured by the volley's damage: white for a bullet, yellow around 45, red from ~80 (a rail); rapid hits within 0.12 s merge, so a lightning stream warms up. Thicker and bigger with damage.
+- **Headshot**: a machinegun or railgun volley whose ray met the head sphere first gets a gold X inside a ring that snaps open, and a bright bell "ding" over the hit beep (the same `head` flag the announcer's *Headshot!* uses).
+- **Flinch**: the victim's avatar tilts back away from the shooter (0.32 rad, 0.035 units of push) and flashes white for 0.22 s — a transform and tint on the existing avatar draw. The shooter sees it at once for their own hits; the server broadcasts `{t:'fl', id, by, dmg}` from `damage()` for every non-lethal hit (bots', rockets', barrels' too), and a shooter skips the echo of their own.
+- **Kill confirm**: on the server's `hc` with `kill`, a red X, a burst of spikes and a little skull pop over the crosshair (0.65 s), the kill chime, and a hitstop-like jolt of the view model (0.14 s, back and down). The aim never moves.
+
+### Balance
+
+Play found the machinegun useless at range in hyperbolic space (100 bullets, no kills) and short of ammo. The reason is geometry: a target's angular radius is asin(sinh r / sinh d) in H against atan(r / d) in E — at 4 units it is 0.0055 rad in H against 0.0375 in E, smaller than the old 0.025 rad spread by a factor of 4.5.
+
+- **Spread is a footprint, not an angle** (`spreadIn` in `public/shared.js`, used by the client, bots and the test). In a hyperbolic world the cone is narrowed so that at `spreadAt` player units it is as wide as the euclidean cone there: sin θ = sinh(R tan θ_E) / sinh R. Machinegun 0.02 rad in E (was 0.025; Q3's is 200/8192 ≈ 0.024) matched at 3 units → 0.006 rad in H; shotgun 0.09 matched at 1.5 units → 0.064 in H, 0.027 in H4. Floor at a quarter of the E spread (H4's machinegun is 0.005), and never wider than E (spherical targets look *bigger* at range, and near the antipode the match would blow up). This is curvature-aware because a flat number can't be right in both E and H: tuned for H@4 it would be a laser in E, tuned for E it can't hit in H.
+- The shotgun's first pellet is now on the axis, as its comment always said (it had a random disc of the full spread).
+- **Ammo**: the bullet box gives 100 (was 50) and respawns in 20 s (was 30); you still spawn with 100.
+- No damage falloff: the machinegun's problem was hitting, not killing, and falloff would only make range worse.
+- **Lightning gun range unchanged** at 4.6 units in every world: measured, 95 % of ticks still land at 4 units in H with perfect aim, and at 4.6 units in H a target is 0.003 rad across — the same apparent size as at ~49 units in E — so a longer beam in H would reach things nobody can see. Rail and rocket unchanged.
+
+`node tools/balance.mjs`: a perfect-aim, stationary shooter (only weapon spread) against a target strafing at 320 qu/s with A/D reversals every 0.25–0.7 s; hitscan rays tested against the body and head spheres, rockets flown along the geodesic without lead. Hit % and median time-to-kill on 100 hp, no armour (400 trials):
+
+| | E@1 | E@2 | E@4 | H@1 | H@2 | H@4 |
+|---|---|---|---|---|---|---|
+| mg before | 100 % 1.4 s | 100 % 1.4 s | 100 % 1.4 s | 100 % 1.4 s | 96 % 1.4 s | **3 %, never** |
+| mg after | 100 % 1.4 s | 100 % 1.4 s | 100 % 1.4 s | 100 % 1.4 s | 100 % 1.4 s | **54 %, 2.3 s** |
+| sg before | 100 % 0 s | 70 % 1.0 s | 2 %, never | 100 % 0 s | 2 %, never | 0 % |
+| sg after | 100 % 0 s | 72 % 1.0 s | 10 % 8 s | 100 % 0 s | **29 % 2.0 s** | 9 % 9 s |
+| lg | 100 % 0.6 s | 100 % 0.6 s | 100 % 0.6 s | 100 % 0.6 s | 100 % 0.6 s | 95 % 0.6 s |
+| rg | 100 % 0 s | 100 % 0 s | 100 % 0 s | 100 % 0 s | 100 % 0 s | 100 % 0 s |
+| rl (no lead) | 28 % 4.3 s | 23 % 5.9 s | 31 % 4.9 s | 32 % 4.2 s | 29 % 4.5 s | 38 % 4.1 s |
+
+("never" = not within 12 s.) With perfect instant aim the strafing doesn't matter to hitscan; it is there for the rockets.
+
 ## Items and loadout
 
 You spawn Quake 3 style with the **machinegun and 100 bullets**, nothing else; everything else is on the map. Walk over an item to take it — only if it does you any good (no health at full health, no armour at 200, no ammo at 200). Numbers in `ITEMS` (`public/shared.js`).
@@ -46,7 +77,7 @@ You spawn Quake 3 style with the **machinegun and 100 bullets**, nothing else; e
 | Yellow Armour | +50 armour | 200 | 25 s |
 | Red Armour | +100 armour | 200, decays 1/s back to 100 | 25 s |
 | Shotgun / Rocket Launcher / Lightning Gun / Railgun | the weapon + 10 shells / 10 rockets / 100 cells / 10 slugs (tops up to that, or +1 if you already have more) | ammo 200 | 5 s |
-| Ammo box | bullets 50 · shells 10 · rockets 5 · cells 60 · slugs 10 | 200 | 30 s |
+| Ammo box | bullets 100 · shells 10 · rockets 5 · cells 60 · slugs 10 | 200 | 30 s (bullets 20 s) |
 
 - **Armour** soaks ⌈⅔⌉ of every hit while it lasts (100 armour, take 60 → −20 hp, −40 armour).
 - **Ammo**: one per shot — a whole shotgun volley, one 50 ms lightning tick, one rocket. Weapons you don't own are greyed on the bar and can't be selected; each owned slot shows its ammo. Picking up a better weapon (mg < sg < lg < rl < rg) switches to it; running dry clicks and switches to the best gun with ammo.
@@ -69,9 +100,11 @@ Barrels have 40 hp and respawn after 30 s (popping up out of the floor; never in
 
 ## Controls
 
-`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`5` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
+`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `C` / `Ctrl` crouch (land crouched at speed to slide) · `1`–`5` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
 
-The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, default 100°, master volume), saved in your browser, and each world card shows who is playing there right now.
+Browsers don't let a page swallow `Ctrl+W`, so crouch-walking forward with `Ctrl` would close the tab: while you're in a match the page asks before unloading. `C` is the safe crouch key.
+
+The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, default 100°, master volume, damage numbers, announcer, **movement style** vq3 / cpm), saved in your browser, and each world card shows who is playing there right now.
 
 Dead (after the death cam) or spectating: click / `Space` next player, `V` free-fly (`WASD`, `E`/`Q` up/down, `Shift` faster), `F` eye / chase cam.
 
@@ -114,12 +147,37 @@ The match (`match.js`) runs **lobby → countdown → live → intermission → 
 - **Jump pads** (glowing orange rings, on the minimap too) sit at `layout().pads` sites, one or two per world. Stepping on one sets your velocity to the pad's launch (up 3.2, forward 2.4 units/s: ≈ 1 unit high, 3 units long), aimed at the arena centre.
 - **Knockback**: `applyKnock(view, me, from, strength)` pushes you away from a world point at `strength` units/s, horizontally and vertically (rocket jumps). Weapons reach it as `G.knock(p, s)`.
 - **Portals** carry velocity through: the local-frame velocity keeps its coordinates on the far side, scaled by the world-scale ratio like your height, so speed in qu/s is unchanged.
-- Console: `hypo.vel()` gives `{vx, vz, vy, y, qu}`; `hypo.knock(p, s)`.
+- Console: `hypo.vel()` gives `{vx, vz, vy, y, qu, ground, crouch, slide, style}`; `hypo.knock(p, s)`.
+
+### Movement styles, crouch and slide
+
+Settings → **movement style** (per player: movement is client-side and the server trusts it as before; bots always move vq3).
+
+- **vq3** (default): Quake 3 as above.
+- **cpm** (CPMA-style, `CPM` in `public/movement.js`): *air control* — holding only forward (or back) in the air bends the velocity toward the view at 32·150·dot²·dt qu/s per frame without changing its length; *strafe-only* air accel (A or D alone) is 70 with the wish speed capped at 30 qu/s (tight air turns); air accel is 2.5 when pushing against your velocity; *double jump* — a fresh press of jump (not a held auto-hop) within 0.4 s of landing adds 100 qu/s (≈ 86 qu high instead of 46).
+- **Crouch** (both styles): `C` / `Ctrl`. The eye drops from 0.28 to 0.18 (eased), walking speed ×0.45 (144 qu/s), and the hitbox shrinks: body sphere centre 0.085 (from 0.15), head sphere centre 0.15 (from 0.26), so the top of the head is at 0.225. The state carries `c: 1`, snapshots relay it, the server keeps it in the lag-compensation history and rejects a claimed hit whose ray passes more than 0.02 above the (rewound) victim's head; shooters and bots trace the crouched spheres, and remotes are drawn with a squat avatar. `tools/crouch-test.mjs` checks it over the wire: a ray at standing head height hits a standing player and misses a crouched one; rays at the crouched body or head hit.
+- **Slide**: landing with crouch held at ≥ 300 qu/s starts a 0.6 s slide — friction ×0.08 and no ground acceleration, so the momentum carries; jumping out of it keeps the speed. A scrape plays.
+
+Measured (`node tools/movement.mjs`, pmove at 125 Hz on an empty floor):
+
+| | vq3 | cpm |
+|---|---|---|
+| strafe-jump ladder, W+D, speed at each landing (qu/s) | 320 → 491 → 616 → 720 → 810 | same |
+| D only | 320 → 489 → 615 → 719 → 810 | 320 → 405 → 475 → 536 → 591 (30 qu/s wish, tight turns) |
+| air steering: W only, view swung 90° in 0.3 s of a hop from 320 | velocity follows 25°, 413 qu/s | follows 90°, 362 qu/s |
+| same from 600 qu/s | 13°, 625 qu/s | 85°, 600 qu/s (no speed lost) |
+| second jump, pressed 0.15 s after landing | 46 qu | 86 qu (double jump); held auto-hop 46 |
+
+| landing at, no keys after | plain: distance, speed 0.6 s later | crouched slide |
+|---|---|---|
+| 320 qu/s | 0.28 units, 0 | 1.21 units, 228 qu/s |
+| 500 qu/s | 0.46 units, 0 | 1.91 units, 357 qu/s |
+| 700 qu/s | 0.66 units, 0 | 2.70 units, 499 qu/s |
 
 ## HUD and feedback
 
 - **Sky**: a gradient from the world's ground colour through the horizon (the fog colour, so distant geometry melts into it) to the zenith, oriented by the true floor normal at your eye, so in hyperbolic space the horizon tilts exactly as the floor does. Hyperbolic skies have faint stars, anchored to the world (radially transported frame) rather than the screen. Portal openings show the destination's sky.
-- **Hit markers**: a white X when your shot lands (the server confirms player hits with `hc`), red and larger on a kill. The crosshair blooms when you fire.
+- **Hit markers**: an X coloured by damage when your shot lands (the server confirms player hits with `hc`), a gold ringed variant on a headshot, and a skull burst on a kill (see Hit feedback under Weapons). The crosshair blooms when you fire.
 - **Damage direction**: a red arc round the crosshair points at whoever hurt you (or the blast) and fades over a second.
 - **Death effect** (`fx.gibs`): a flash and puff of the player's colour, white-hot sparks and a few small glowing gibs that arc under gravity along the floor normal, skid and fade.
 - **Death cam**: when fragged you see "FRAGGED BY *name* — *weapon*" for 2.5 s from above and behind where you fell, turned towards your killer if they are in the same world. You are hidden from others (`dead` in your state) and get one second of spawn protection afterwards (cyan tint).
@@ -151,7 +209,7 @@ The client (`public/announcer.js`) plays one clip at a time through the master v
 
 - `public/geom.js` — shared math (client + server). Points are 4-vectors, isometries 4×4 matrices: hyperboloid model (K=−1), homogeneous coords (K=0), unit 3-sphere (K=+1). Builds the floor tiling by BFS over edge half-turns.
 - `public/weapons.js` — the arsenal: switching, hitscan tracing, rockets/splash, the first-person view models (walk bob, mouse sway) and the weapon bar. `public/fx.js` — transient weapon effects (tracers, rails, lightning, sparks, smoke, flashes).
-- `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings. `public/lobby.js` — lobby, match HUD (clock, lead, countdown) and intermission screen. `public/spectate.js` — follow and free-fly cameras. `public/modes.js` — match settings and modes (shared).
+- `public/sky.js` — the sky pass. `public/marks.js` — hit markers, headshot and kill confirm (overlay above the crosshair). `public/hud.js` — crosshair, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings. `public/lobby.js` — lobby, match HUD (clock, lead, countdown) and intermission screen. `public/spectate.js` — follow and free-fly cameras. `public/modes.js` — match settings and modes (shared).
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
 - `bots.js` — server-side bots (see below). `pickups.js` — item availability, what an item gives, armour absorption, decay. `announcer.js` — kill streaks and announcer events. `match.js` — lobby, host, match phases, limits, accuracy.
 - `server.js` — static files + WebSocket rooms. Clients own their movement, victims report projectile hits (first report per bullet wins), hitscan hits are claimed by the shooter and checked with lag compensation; the server runs bots and score at 30 Hz.

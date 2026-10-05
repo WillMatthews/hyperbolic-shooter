@@ -147,6 +147,15 @@ const SOUNDS = {
     tone(o, t + 0.08, 0.25, 0.08, 'square', 660, 655);
     noise(o, t, 0.05, 0.2, 'highpass', 6000);
   },
+  // headshot: a bright bell "ding" over the hit beep
+  ding(o, t) {
+    tone(o, t, 0.55, 0.3, 'sine', 1760, 1752, 0.002);
+    tone(o, t, 0.32, 0.12, 'sine', 4410, 4390, 0.002);
+    tone(o, t, 0.2, 0.07, 'triangle', 2640, 2630, 0.002);
+    noise(o, t, 0.02, 0.22, 'highpass', 7000);
+  },
+  // crouch-slide: a scrape along the floor
+  slide(o, t) { noise(o, t, 0.5, 0.28, 'bandpass', 1100, 350, 1.2, 0.02); },
   impact(o, t) { noise(o, t, 0.05, 0.35, 'bandpass', 2400 + Math.random() * 1500, 1200, 2.5); },
   hurt(o, t) { tone(o, t, 0.22, 0.3, 'sawtooth', 220, 70); noise(o, t, 0.15, 0.4, 'lowpass', 800, 200); },
   die(o, t) { tone(o, t, 0.9, 0.35, 'sawtooth', 400, 40); noise(o, t, 0.9, 0.5, 'lowpass', 2000, 100); },

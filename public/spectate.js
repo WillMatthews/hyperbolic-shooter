@@ -6,6 +6,7 @@
 // their own world, so they respawn where they died.
 
 import { mul, pos, solidAt } from './geom.js';
+import { CROUCH } from './shared.js';
 
 let G = null; // {me, view, remotes, enterWorld(key, M)}
 export const S = { id: null, free: false, eye: false, h: 0 };
@@ -59,7 +60,7 @@ export function spectateCamera(same) {
   if (S.free) return mul(mul(me.M, sp.trans(1, S.h)), sp.rot(1, 2, me.pitch));
   const r = target(same);
   if (!r || r.w !== v.key) return null;
-  const E = mul(mul(r.M, sp.trans(1, v.dim.eye + (r.y || 0))), sp.rot(1, 2, r.pitch || 0));
+  const E = mul(mul(r.M, sp.trans(1, (r.crouch ? CROUCH.eye * sc : v.dim.eye) + (r.y || 0))), sp.rot(1, 2, r.pitch || 0));
   if (S.eye) return E;
   // behind and a little above, pulled in where scenery (or the floor) is in the way
   const U = mul(mul(r.M, sp.trans(1, v.dim.eye + (r.y || 0) + 0.12 * sc)), sp.rot(1, 2, (r.pitch || 0) * 0.6 - 0.15));

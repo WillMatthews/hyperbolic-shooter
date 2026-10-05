@@ -1,4 +1,5 @@
-// HUD: crosshair, hit markers, damage-direction arcs (one 2D overlay canvas),
+// HUD: crosshair, damage-direction arcs (one 2D overlay canvas; hit markers and
+// the kill confirm are marks.js, a layer above it),
 // floating damage numbers, HP/score readout, kill feed, scoreboard, death screen, spawn shield, and
 // the line-of-sight test that hides floating labels behind scenery.
 
@@ -13,13 +14,8 @@ export const wepName = (k) => ARSENAL[k]?.name || String(k || '');
 
 // ---------------------------------------------------------------- overlay
 
-let hitT = 9, hitKill = false;
 let hurts = []; // {w, p, age}: world point the damage came from
 
-export function hitMarker(kill) {
-  hitKill = kill || (hitKill && hitT < 0.5); // a plain hit doesn't cancel a kill marker
-  hitT = 0;
-}
 export function hurtFrom(w, p) {
   hurts.push({ w, p, age: 0 });
   if (hurts.length > 6) hurts.shift();
@@ -33,7 +29,6 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
   const cx = W / 2, cy = H / 2;
-  hitT += dt;
 
   // damage arcs: bearing of the source in my body frame, 0 = straight ahead
   hurts = hurts.filter((h) => (h.age += dt) < 1 && h.w === me.w);
@@ -68,22 +63,6 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
   }
   ctx.fillStyle = 'rgba(255,244,220,0.9)';
   ctx.fillRect(cx - 1, cy - 1, 2, 2);
-
-  // hit marker: an X, red and bigger on a kill
-  const life = hitKill ? 0.5 : 0.25;
-  if (hitT < life) {
-    const al = 1 - hitT / life, s0 = hitKill ? 9 : 6, s1 = s0 + (hitKill ? 9 : 5) + 4 * (hitT / life);
-    for (const [w, col] of [[hitKill ? 6 : 4, `rgba(0,0,0,${0.4 * al})`], [hitKill ? 3.5 : 2, hitKill ? `rgba(255,50,50,${al})` : `rgba(255,255,255,${al})`]]) {
-      ctx.strokeStyle = col;
-      ctx.lineWidth = w;
-      ctx.beginPath();
-      for (const [dx, dy] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
-        ctx.moveTo(cx + dx * s0 * 0.707, cy + dy * s0 * 0.707);
-        ctx.lineTo(cx + dx * s1 * 0.707, cy + dy * s1 * 0.707);
-      }
-      ctx.stroke();
-    }
-  }
 }
 
 // ---------------------------------------------------------------- damage numbers

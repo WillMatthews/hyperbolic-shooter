@@ -69,6 +69,12 @@ export class WorldView {
     avatar.box(-0.055, 0.055, 0.21, 0.31, -0.055, 0.055, WHITE);
     avatar.box(-0.045, 0.045, 0.24, 0.28, -0.062, -0.05, [0.08, 0.08, 0.1]);
     avatar.box(0.06, 0.09, 0.13, 0.16, -0.22, -0.02, [0.25, 0.25, 0.28]);
+    // crouched: squat body, head lowered to HEAD.crouch
+    const avatarCrouch = new Builder(sp, sc);
+    avatarCrouch.box(-0.075, 0.075, 0, 0.12, -0.06, 0.06, WHITE, 2);
+    avatarCrouch.box(-0.055, 0.055, 0.105, 0.205, -0.055, 0.055, WHITE);
+    avatarCrouch.box(-0.045, 0.045, 0.135, 0.175, -0.062, -0.05, [0.08, 0.08, 0.1]);
+    avatarCrouch.box(0.06, 0.09, 0.06, 0.09, -0.22, -0.02, [0.25, 0.25, 0.28]);
 
     // health orb: glowing sphere pierced by a bright white cross (green; the mega is big and blue)
     const orbOf = (R, hue) => {
@@ -170,7 +176,7 @@ export class WorldView {
 
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
-      avatar: avatar.mesh(), bullet: bullet.mesh(), orb, mega, pad: pad.mesh(),
+      avatar: avatar.mesh(), avatarCrouch: avatarCrouch.mesh(), bullet: bullet.mesh(), orb, mega, pad: pad.mesh(),
       jacket: jacket.mesh(), ammo: ammo.mesh(), ammoGlow: ammoGlow.mesh(), base: base.mesh(),
       arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),

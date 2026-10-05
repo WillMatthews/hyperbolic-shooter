@@ -11,13 +11,26 @@
 // the highest prop top within a step (geom.js propSpan): crates, platforms,
 // ramps, bridges. Walking off an edge falls; walking into a prop's side slides.
 // me.ground says whether the player stood on something after the last step.
+//
+// Movement styles (me.style, client-side, the server trusts movement anyway;
+// bots never set it, so they move vq3):
+//   vq3  Quake 3 as shipped (the default)
+//   cpm  CPMA-style air control: forward-only in the air turns the velocity
+//        toward the view without losing speed; strafe-only air accel is
+//        strong but capped at 30 qu/s wish speed; airaccel 2.5 against your
+//        velocity; a fresh jump within 0.4 s of landing adds 100 qu/s (double jump).
+// Both: crouch (cmd.crouch) lowers the eye and the hitbox and slows walking;
+// landing crouched at speed starts a slide: SLIDE.time s of low friction.
 
 import { ORIGIN, mul, pos, walkable, propSpan, STEP_UP, PLAYER_TALL } from './geom.js';
-import { QU, PAD } from './shared.js';
+import { QU, PAD, PLAYER, CROUCH } from './shared.js';
 import { hop, blocked } from './portalgeo.js';
 
 // Q3 cvars, in Quake units (× QU → player units, × world.scale → curvature units)
 export const PM = { friction: 6, stopspeed: 100, accel: 10, airaccel: 1 };
+export const CPM = { aircontrol: 150, airstop: 2.5, strafeaccel: 70, strafewish: 30, dbljump: 100, dblwindow: 0.4 };
+export const SLIDE = { min: 300, time: 0.6, friction: 0.08 }; // min landing speed (qu/s), duration, friction factor
+export const STYLES = ['vq3', 'cpm'];
 const STEP = 0.04;   // max substep (player units): thinner than any pillar, so no tunnelling
 const PROBE = 0.03;  // wall-normal probe radius (player units)
 const BUMPS = 4;     // wall clips per frame (Q3 uses 4)
@@ -45,10 +58,10 @@ function sync(view, me) {
   me.vw = me.w;
 }
 
-function friction(me, dt, u) {
+function friction(me, dt, u, f = 1) {
   const speed = Math.hypot(me.vx, me.vz);
   if (speed < u) { me.vx = me.vz = 0; return; }
-  const drop = Math.max(speed, PM.stopspeed * u) * PM.friction * dt;
+  const drop = Math.max(speed, PM.stopspeed * u) * PM.friction * f * dt;
   const k = Math.max(0, speed - drop) / speed;
   me.vx *= k; me.vz *= k;
 }
@@ -60,6 +73,18 @@ function accelerate(me, wx, wz, wishspeed, accel, dt) {
   if (add <= 0) return;
   const a = Math.min(accel * dt * wishspeed, add);
   me.vx += a * wx; me.vz += a * wz;
+}
+
+// CPM_PM_Aircontrol: with forward only held, bend the velocity toward the wish
+// direction, keeping its length (u: one qu/s in curvature units).
+function airControl(me, wx, wz, dt, u) {
+  const speed = Math.hypot(me.vx, me.vz);
+  if (speed < 1e-9) return;
+  const nx = me.vx / speed, nz = me.vz / speed, dot = nx * wx + nz * wz;
+  if (dot <= 0) return;
+  const k = 32 * CPM.aircontrol * dot * dot * dt * u;
+  const ax = nx * speed + wx * k, az = nz * speed + wz * k, n = Math.hypot(ax, az);
+  me.vx = (ax / n) * speed; me.vz = (az / n) * speed;
 }
 
 // Unit vector (local x, z) pointing away from scenery near frame M, or null if boxed in.
@@ -117,16 +142,25 @@ function padAt(view, me) {
   return (view.L.pads || []).find((p) => sp.dist(pos(p.M), here) < r);
 }
 
-// One movement tick. cmd = {fwd, side, jump} (each -1..1 / bool) or null for no input.
+// Eye height above the feet (curvature units), easing between standing and crouched.
+export const eyeHeight = (view, me) => (me.eyeH ?? PLAYER.eye) * view.W.scale;
+
+// One movement tick. cmd = {fwd, side, jump, crouch} (each -1..1 / bool) or null for no input.
 // Returns {hop, pad, jump}: hop is portals.js hop()'s result (already applied to
 // the velocity and height; the caller switches worlds to hop.dest / hop.M).
 export function pmove(view, me, dt, cmd) {
   sync(view, me);
   const sp = view.sp, sc = view.W.scale, d = view.dim, u = QU * sc;
-  const ev = { hop: null, pad: false, jump: false };
+  const ev = { hop: null, pad: false, jump: false, slide: false, dbl: false };
+  const cpm = me.style === 'cpm';
   const span = propSpan(sp, view.T, pos(me.M), me.y, sc);
   let ground = me.y <= span.g + 1e-6 && me.vy <= 0;
   if (ground) me.y = span.g;
+  me.crouch = !!cmd?.crouch;
+  me.eyeH = (me.eyeH ?? PLAYER.eye) + ((me.crouch ? CROUCH.eye : PLAYER.eye) - (me.eyeH ?? PLAYER.eye)) * Math.min(1, dt * 16);
+  if (!me.crouch || !ground) me.slideT = 0;
+  const fresh = !!cmd?.jump && !me.jumpHeld; // a new press, not a held auto-hop
+  me.jumpHeld = !!cmd?.jump;
 
   const pad = ground && padAt(view, me);
   if (pad) {
@@ -137,24 +171,43 @@ export function pmove(view, me, dt, cmd) {
   } else if (ground && cmd?.jump) {
     // auto-bunnyhop: holding jump re-jumps on the landing frame, skipping its friction
     me.vy = d.jump;
-    ground = false; ev.jump = true;
+    // cpm double jump: pressed again soon after landing
+    if (cpm && fresh && me.landT > 0 && me.landT <= CPM.dblwindow) { me.vy += CPM.dbljump * u; ev.dbl = true; }
+    ground = false; ev.jump = true; me.slideT = 0;
   }
 
   let wx = cmd ? cmd.side : 0, wz = cmd ? -cmd.fwd : 0;
   const wl = Math.hypot(wx, wz);
   if (wl) { wx /= wl; wz /= wl; }
-  if (ground) friction(me, dt, u);
-  if (wl) accelerate(me, wx, wz, d.speed, ground ? PM.accel : PM.airaccel, dt);
+  if (ground) {
+    // sliding: low friction and no acceleration, so the momentum carries
+    if (me.slideT > 0) { me.slideT -= dt; friction(me, dt, u, SLIDE.friction); }
+    else {
+      friction(me, dt, u);
+      if (wl) accelerate(me, wx, wz, d.speed * (me.crouch ? CROUCH.speed : 1), PM.accel, dt);
+    }
+  } else if (wl) {
+    if (!cpm) accelerate(me, wx, wz, d.speed, PM.airaccel, dt);
+    else {
+      const side = cmd.side && !cmd.fwd, against = me.vx * wx + me.vz * wz < 0;
+      accelerate(me, wx, wz, side ? Math.min(d.speed, CPM.strafewish * u) : d.speed, side ? CPM.strafeaccel : against ? CPM.airstop : PM.airaccel, dt);
+      if (cmd.fwd && !cmd.side) airControl(me, wx, wz, dt, u);
+    }
+  }
 
   if (!ground) {
     // exact for constant gravity, so jump height is v²/2g at any frame rate
     const v0 = me.vy;
     me.vy -= d.grav * dt;
     me.y += ((v0 + me.vy) / 2) * dt;
-    const head = PLAYER_TALL * sc;
+    const head = (me.crouch ? CROUCH.top : PLAYER_TALL) * sc;
     if (me.vy > 0 && me.y + head > span.ceil) { me.y = Math.max(span.g, span.ceil - head); me.vy = 0; } // bonk
-    if (me.y <= span.g) { me.y = span.g; me.vy = 0; ground = true; }
-  }
+    if (me.y <= span.g) {
+      me.y = span.g; me.vy = 0; ground = true; me.landT = 0;
+      // landing crouched at speed: slide
+      if (me.crouch && Math.hypot(me.vx, me.vz) >= SLIDE.min * u) { me.slideT = SLIDE.time; ev.slide = true; }
+    }
+  } else me.landT = (me.landT ?? 1) + dt;
   me.ground = ground && me.vy <= 0;
 
   const from = pos(me.M);
