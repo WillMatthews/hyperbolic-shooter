@@ -64,19 +64,36 @@ export function ident() {
   m[0] = m[5] = m[10] = m[15] = 1;
   return m;
 }
+export function identInto(m) {
+  m.fill(0);
+  m[0] = m[5] = m[10] = m[15] = 1;
+  return m;
+}
 
-export function mul(A, B) {
-  const o = new Float64Array(16);
-  for (let c = 0; c < 4; c++)
-    for (let r = 0; r < 4; r++) {
-      let s = 0;
-      for (let k = 0; k < 4; k++) s += A[k * 4 + r] * B[c * 4 + k];
-      o[c * 4 + r] = s;
-    }
+export const mul = (A, B) => mulInto(new Float64Array(16), A, B);
+
+// In-place variants for per-frame code (mul/pos/apply/inv allocate; these
+// write into o). o may be either argument.
+const tmpA = new Float64Array(16);
+export function mulInto(o, A, B) {
+  if (o === A) { tmpA.set(A); A = tmpA; }
+  for (let c = 0; c < 4; c++) {
+    const b0 = B[c * 4], b1 = B[c * 4 + 1], b2 = B[c * 4 + 2], b3 = B[c * 4 + 3];
+    for (let r = 0; r < 4; r++) o[c * 4 + r] = 0 + A[r] * b0 + A[4 + r] * b1 + A[8 + r] * b2 + A[12 + r] * b3; // 0 +: same rounding as before
+  }
   return o;
 }
 
 export const pos = (M) => [M[12], M[13], M[14], M[15]];
+export function posInto(o, M) { o[0] = M[12]; o[1] = M[13]; o[2] = M[14]; o[3] = M[15]; return o; }
+
+// Scratch pools: tmpM()/tmpV() hand out the next of 64 rotating matrices /
+// 4-vectors. Only for values used at once (e.g. a draw() argument), never kept.
+const POOL = 64;
+const mPool = Array.from({ length: POOL }, () => new Float64Array(16)), vPool = Array.from({ length: POOL }, () => [0, 0, 0, 0]);
+let mI = 0, vI = 0;
+export const tmpM = () => mPool[(mI = (mI + 1) & (POOL - 1))];
+export const tmpV = () => vPool[(vI = (vI + 1) & (POOL - 1))];
 
 export class Space {
   constructor(K) {
@@ -87,8 +104,10 @@ export class Space {
   S(d) { return this.K < 0 ? Math.sinh(d) : this.K > 0 ? Math.sin(d) : d; }
 
   // translate distance d along axis (0=x, 1=y, 2=z)
-  trans(axis, d) {
-    const m = ident(), c = this.C(d), s = this.S(d);
+  trans(axis, d) { return this.transInto(new Float64Array(16), axis, d); }
+  transInto(m, axis, d) {
+    identInto(m);
+    const c = this.C(d), s = this.S(d);
     m[axis * 4 + axis] = c;
     m[15] = c;
     m[12 + axis] = s;
@@ -97,15 +116,18 @@ export class Space {
   }
 
   // rotate in the plane of axes a,b (a → b for positive t)
-  rot(a, b, t) {
-    const m = ident(), c = Math.cos(t), s = Math.sin(t);
+  rot(a, b, t) { return this.rotInto(new Float64Array(16), a, b, t); }
+  rotInto(m, a, b, t) {
+    identInto(m);
+    const c = Math.cos(t), s = Math.sin(t);
     m[a * 4 + a] = c; m[a * 4 + b] = s;
     m[b * 4 + a] = -s; m[b * 4 + b] = c;
     return m;
   }
 
-  inv(M) {
-    const o = new Float64Array(16);
+  inv(M) { return this.invInto(new Float64Array(16), M); }
+  invInto(o, M) {
+    if (o === M) { tmpA.set(M); M = tmpA; }
     if (this.K !== 0) {
       for (let r = 0; r < 4; r++)
         for (let c = 0; c < 4; c++)
@@ -114,31 +136,35 @@ export class Space {
     }
     for (let r = 0; r < 3; r++) {
       for (let c = 0; c < 3; c++) o[c * 4 + r] = M[r * 4 + c];
+      o[r * 4 + 3] = 0;
       o[12 + r] = -(M[r * 4] * M[12] + M[r * 4 + 1] * M[13] + M[r * 4 + 2] * M[14]);
     }
     o[15] = 1;
     return o;
   }
 
-  apply(M, p) {
-    const o = [0, 0, 0, 0];
-    for (let r = 0; r < 4; r++)
-      o[r] = M[r] * p[0] + M[4 + r] * p[1] + M[8 + r] * p[2] + M[12 + r] * p[3];
+  apply(M, p) { return this.applyInto([0, 0, 0, 0], M, p); }
+  applyInto(o, M, p) {
+    const x = p[0], y = p[1], z = p[2], w = p[3];
+    for (let r = 0; r < 4; r++) o[r] = M[r] * x + M[4 + r] * y + M[8 + r] * z + M[12 + r] * w;
     return o;
   }
 
-  norm(p) {
+  norm(p) { return this.normInto([0, 0, 0, 0], p); }
+  normInto(o, p) {
     let n;
     if (this.K < 0) n = Math.sqrt(Math.max(1e-12, p[3] * p[3] - p[0] * p[0] - p[1] * p[1] - p[2] * p[2]));
-    else if (this.K > 0) n = Math.hypot(p[0], p[1], p[2], p[3]);
+    else if (this.K > 0) n = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]); // not hypot: it allocates
     else n = p[3];
-    return [p[0] / n, p[1] / n, p[2] / n, p[3] / n];
+    o[0] = p[0] / n; o[1] = p[1] / n; o[2] = p[2] / n; o[3] = p[3] / n;
+    return o;
   }
 
   dist(a, b) {
     if (this.K < 0) return Math.acosh(Math.max(1, a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]));
     if (this.K > 0) return Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])));
-    return Math.hypot(a[0] / a[3] - b[0] / b[3], a[1] / a[3] - b[1] / b[3], a[2] / a[3] - b[2] / b[3]);
+    const x = a[0] / a[3] - b[0] / b[3], y = a[1] / a[3] - b[1] / b[3], z = a[2] / a[3] - b[2] / b[3];
+    return Math.sqrt(x * x + y * y + z * z);
   }
 
   // signed distance above the floor plane y = 0
@@ -156,39 +182,48 @@ export class Space {
 
   // Fermi coordinates: walk (x,z) along the floor, then y straight up.
   // Objects modelled in these coords stand upright with "vertical" walls.
-  fermi(x, y, z) {
+  fermi(x, y, z) { return this.fermiInto([0, 0, 0, 0], x, y, z); }
+  fermiInto(o, x, y, z) {
     const r = Math.hypot(x, z);
     const k = r < 1e-9 ? 1 : this.S(r) / r;
     const cy = this.C(y), cr = this.C(r);
-    return [x * k * cy, this.S(y), z * k * cy, cr * cy];
+    o[0] = x * k * cy; o[1] = this.S(y); o[2] = z * k * cy; o[3] = cr * cy;
+    return o;
   }
 
   // translation taking the origin to exp(v), v a tangent vector at the origin
-  transl(v) {
+  transl(v) { return this.translInto(new Float64Array(16), v); }
+  translInto(m, v) {
     const d = Math.hypot(v[0], v[1], v[2]);
-    const m = ident();
+    identInto(m);
     if (d < 1e-12) return m;
-    const u = [v[0] / d, v[1] / d, v[2] / d], c = this.C(d), s = this.S(d);
+    const u0 = v[0] / d, u1 = v[1] / d, u2 = v[2] / d, c = this.C(d), s = this.S(d);
     for (let j = 0; j < 3; j++) {
-      for (let r = 0; r < 3; r++) m[j * 4 + r] += (c - 1) * u[r] * u[j];
-      m[j * 4 + 3] = -this.K * s * u[j];
-      m[12 + j] = s * u[j];
+      const uj = j === 0 ? u0 : j === 1 ? u1 : u2;
+      m[j * 4] += (c - 1) * u0 * uj;
+      m[j * 4 + 1] += (c - 1) * u1 * uj;
+      m[j * 4 + 2] += (c - 1) * u2 * uj;
+      m[j * 4 + 3] = -this.K * s * uj;
+      m[12 + j] = s * uj;
     }
     m[15] = c;
     return m;
   }
 
   // inverse of exp: the tangent vector at the origin pointing at q, length = dist
-  log(q) {
-    if (this.K === 0) return [q[0] / q[3], q[1] / q[3], q[2] / q[3]];
+  log(q) { return this.logInto([0, 0, 0], q); }
+  logInto(o, q) {
+    if (this.K === 0) { o[0] = q[0] / q[3]; o[1] = q[1] / q[3]; o[2] = q[2] / q[3]; return o; }
     const n = Math.hypot(q[0], q[1], q[2]);
-    if (n < 1e-12) return [0, 0, 0];
+    if (n < 1e-12) { o[0] = o[1] = o[2] = 0; return o; }
     const d = this.dist(q, ORIGIN);
-    return [(q[0] / n) * d, (q[1] / n) * d, (q[2] / n) * d];
+    o[0] = (q[0] / n) * d; o[1] = (q[1] / n) * d; o[2] = (q[2] / n) * d;
+    return o;
   }
 
   // foot of the perpendicular from p to the floor
-  foot(p) { return this.norm([p[0], 0, p[2], p[3]]); }
+  foot(p) { return this.footInto([0, 0, 0, 0], p); }
+  footInto(o, p) { o[0] = p[0]; o[1] = 0; o[2] = p[2]; o[3] = p[3]; return this.normInto(o, o); }
 
   g(M, i, j) {
     let s = M[i * 4] * M[j * 4] + M[i * 4 + 1] * M[j * 4 + 1] + M[i * 4 + 2] * M[j * 4 + 2];
@@ -330,12 +365,15 @@ export function tileAt(sp, tiling, pt) {
 
 // Can a player whose feet are y above the floor stand here? On a tile, not
 // inside a tower or pillar, not walking into the side of a prop.
+// (scratch for the collision tests below: they run per movement substep and per label sample)
+const wkP = [0, 0, 0, 0], wkS = { g: 0, ceil: Infinity, block: false }, itM = new Float64Array(16), itQ = [0, 0, 0, 0], itP = [0, 0, 0, 0];
+const saF = [0, 0, 0, 0], saP = [0, 0, 0, 0], saQ = [0, 0, 0, 0], saL = [0, 0, 0], psQ = [0, 0, 0, 0], psL = [0, 0, 0];
 export function walkable(sp, tiling, pt, scale, y = 0) {
   const i = tileAt(sp, tiling, pt);
   const t = tiling.tiles[i];
-  if (t.tower && sp.dist(pos(t.M), pt) < 0.16 * scale) return false;
-  for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), pt) < 0.07 * scale) return false;
-  if (tiling.propBuckets && propSpan(sp, tiling, pt, y, scale, i).block) return false;
+  if (t.tower && sp.dist(posInto(wkP, t.M), pt) < 0.16 * scale) return false;
+  for (const ci of t.cornerIdx) if (sp.dist(posInto(wkP, tiling.corners[ci]), pt) < 0.07 * scale) return false;
+  if (tiling.propBuckets && propSpan(sp, tiling, pt, y, scale, i, wkS).block) return false;
   return insideTile(sp, tiling, t, pt);
 }
 
@@ -345,10 +383,10 @@ export function insideArena(sp, tiling, pt) {
 
 function insideTile(sp, tiling, t, pt) {
   if (!t.nb.includes(-1)) return true;
-  const q = sp.apply(sp.inv(t.M), pt);
+  const q = sp.applyInto(itQ, sp.invInto(itM, t.M), pt);
   const d0 = sp.dist(q, ORIGIN);
   for (let k = 0; k < tiling.p; k++)
-    if (t.nb[k] < 0 && sp.dist(q, pos(tiling.steps[k])) < d0) return false;
+    if (t.nb[k] < 0 && sp.dist(q, posInto(itP, tiling.steps[k])) < d0) return false;
   return true;
 }
 
@@ -356,11 +394,13 @@ function insideTile(sp, tiling, t, pt) {
 // portal B (space spB, frame PB), preserving its offset and orientation
 // relative to the portal. Exact on the portal plane, approximate elsewhere.
 // k scales the offset (ratio of world scales, so player units are preserved).
-export function transfer(spA, PAinv, spB, PB, M, k = 1) {
-  const local = mul(PAinv, M);
-  const v = spA.log(pos(local));
-  const R = mul(spA.inv(spA.transl(v)), local);
-  return spB.renorm(mul(PB, mul(spB.transl(v.map((x) => x * k)), R)));
+const xL = new Float64Array(16), xR = new Float64Array(16), xT = new Float64Array(16), xP = [0, 0, 0, 0], xv = [0, 0, 0];
+export function transfer(spA, PAinv, spB, PB, M, k = 1, out = new Float64Array(16)) {
+  const local = mulInto(xL, PAinv, M);
+  const v = spA.logInto(xv, posInto(xP, local));
+  const R = mulInto(xR, spA.invInto(xT, spA.translInto(xT, v)), local);
+  v[0] *= k; v[1] *= k; v[2] *= k;
+  return spB.renorm(mulInto(out, PB, mulInto(xR, spB.translInto(xT, v), R)));
 }
 
 // Is a 3D point inside solid scenery (floor in K<=0, arena wall, tower, pillar)?
@@ -369,15 +409,15 @@ export function solidAt(sp, tiling, p, scale) {
   const h = sp.height(p);
   if (h < 0) return sp.K <= 0; // spherical: below the floor is open sky, no scenery
   if (h >= Math.max(TOWER_H * scale, tiling.propTop || 0)) return false; // above all scenery
-  const f = sp.foot(p), ti = tileAt(sp, tiling, f);
+  const f = sp.footInto(saF, p), ti = tileAt(sp, tiling, f);
   const t = tiling.tiles[ti];
   if (h < WALL_H * scale && !insideTile(sp, tiling, t, f)) return true;
-  if (t.tower && h < TOWER_H * scale && sp.dist(pos(t.M), f) < TOWER_R * scale) return true;
-  if (h < 0.5 * scale) for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), f) < PILLAR_R * scale) return true;
+  if (t.tower && h < TOWER_H * scale && sp.dist(posInto(saP, t.M), f) < TOWER_R * scale) return true;
+  if (h < 0.5 * scale) for (const ci of t.cornerIdx) if (sp.dist(posInto(saP, tiling.corners[ci]), f) < PILLAR_R * scale) return true;
   if (tiling.propBuckets && h < tiling.propTop) {
     for (const P of tiling.propBuckets[ti]) {
       if (P.dead) continue;
-      const q = sp.log(sp.apply(P.Minv, f)), x = q[0], z = q[2];
+      const q = sp.logInto(saL, sp.applyInto(saQ, P.Minv, f)), x = q[0], z = q[2];
       if (Math.hypot(x, z) > P.rad) continue;
       for (const a of P.solid) if (h >= a.y0 && inPart(a, x, z, 0) && h <= topOf(a, z)) return true;
     }
@@ -424,14 +464,15 @@ export function attachProps(sp, tiling, props, scale) {
 //   g     the highest standable top at most a step above y (else the floor, 0)
 //   ceil  the lowest underside entirely above the head
 //   block something between a step above the feet and the head (a wall to walk into)
-export function propSpan(sp, tiling, pt, y, scale, ti = tileAt(sp, tiling, pt)) {
-  const out = { g: 0, ceil: Infinity, block: false };
+// out: optional result object to fill (else a new one)
+export function propSpan(sp, tiling, pt, y, scale, ti = tileAt(sp, tiling, pt), out = { g: 0, ceil: Infinity, block: false }) {
+  out.g = 0; out.ceil = Infinity; out.block = false;
   const list = tiling.propBuckets?.[ti];
   if (!list) return out;
   const e = PROP_R * scale, step = y + STEP_UP * scale, head = y + PLAYER_TALL * scale;
   for (const P of list) {
     if (P.dead) continue;
-    const q = sp.log(sp.apply(P.Minv, pt)), x = q[0], z = q[2];
+    const q = sp.logInto(psL, sp.applyInto(psQ, P.Minv, pt)), x = q[0], z = q[2];
     if (Math.hypot(x, z) > P.rad + e) continue;
     for (const a of P.solid) {
       if (!inPart(a, x, z, e)) continue;

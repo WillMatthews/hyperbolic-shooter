@@ -4,7 +4,7 @@
 // (client WorldView, or the server's world records); worldOf(key) resolves
 // destination keys and is set once per process with setWorldLookup.
 
-import { mul, pos, transfer } from './geom.js';
+import { mul, posInto, transfer } from './geom.js';
 import { PORTAL } from './shared.js';
 
 let worldOf = () => null;
@@ -30,10 +30,11 @@ function inOpening(v, q) {
 // Local w > 0 keeps spherical antipodes out; q0/q3 is tan(Fermi x) in the plane.
 // Ending on the plane counts; starting on it doesn't, so an arrival exactly on
 // the partner's plane can't bounce straight back.
+const cA = [0, 0, 0, 0], cB = [0, 0, 0, 0], cP = [0, 0, 0, 0];
+const side = (z) => (z > 1e-7 ? 1 : z < -1e-7 ? -1 : 0);
 export function crossed(v, p, a, b) {
   const sp = v.sp;
-  const qa = sp.apply(p.Pinv, a), qb = sp.apply(p.Pinv, b);
-  const side = (z) => (z > 1e-7 ? 1 : z < -1e-7 ? -1 : 0), sa = side(qa[2]);
+  const qa = sp.applyInto(cA, p.Pinv, a), qb = sp.applyInto(cB, p.Pinv, b), sa = side(qa[2]);
   if (qa[3] <= 0 || qb[3] <= 0 || !sa || side(qb[2]) === sa) return false;
   return inOpening(v, qb);
 }
@@ -48,7 +49,7 @@ export function carry(v, p, M) {
 // The player moved from point a to frame M: did they step through a portal?
 export function hop(v, a, M) {
   for (const p of v.L.portals) {
-    if (!crossed(v, p, a, pos(M))) continue;
+    if (!crossed(v, p, a, posInto(cP, M))) continue;
     const h = carry(v, p, M);
     worldOf(h.dest).sp.planeFix(h.M);
     return h;
@@ -60,7 +61,7 @@ export function hop(v, a, M) {
 export function bulletHop(b, a) {
   const v = worldOf(b.w);
   for (const p of v.L.portals) {
-    if (!crossed(v, p, a, pos(b.B))) continue;
+    if (!crossed(v, p, a, posInto(cP, b.B))) continue;
     const h = carry(v, p, b.B);
     b.w = h.dest; b.B = h.M;
     return true;

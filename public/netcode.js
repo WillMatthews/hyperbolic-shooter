@@ -3,7 +3,7 @@
 // and the server's lag-compensation history), the hitscan ray test, and the
 // client's estimate of the server clock.
 
-import { mul, pos } from './geom.js';
+import { mulInto, pos, posInto } from './geom.js';
 
 export const SNAP_HZ = 30;
 export const INTERP_MIN = 100;  // ms behind the snapshot stream we render remotes
@@ -17,12 +17,15 @@ export const lean = (m) => Array.from(m, r6);
 // Geodesic blend of two floor frames: D = A⁻¹B = transl(v)·rot_y(θ), so
 // A·transl(t v)·rot_y(tθ) walks the geodesic at constant speed while turning
 // at a constant rate. t outside [0,1] extrapolates.
-export function lerpFrame(sp, A, B, t) {
-  const D = mul(sp.inv(A), B);
-  const v = sp.log(pos(D));
-  const R = mul(sp.inv(sp.transl(v)), D);
+const lD = new Float64Array(16), lR = new Float64Array(16), lT = new Float64Array(16), lP = [0, 0, 0, 0], lv = [0, 0, 0], lw = [0, 0, 0];
+export function lerpFrame(sp, A, B, t, out = new Float64Array(16)) {
+  const D = mulInto(lD, sp.invInto(lT, A), B);
+  const v = sp.logInto(lv, posInto(lP, D));
+  const R = mulInto(lR, sp.invInto(lT, sp.translInto(lT, v)), D);
   const th = Math.atan2(R[2], R[0]);
-  return sp.planeFix(mul(mul(A, sp.transl([v[0] * t, v[1] * t, v[2] * t])), sp.rot(0, 2, th * t)));
+  lw[0] = v[0] * t; lw[1] = v[1] * t; lw[2] = v[2] * t;
+  mulInto(out, A, sp.translInto(lT, lw));
+  return sp.planeFix(mulInto(out, out, sp.rotInto(lT, 0, 2, th * t)));
 }
 
 const state = (s, M = s.m) => ({ M, y: s.y, pitch: s.pitch, w: s.w, dead: s.dead, crouch: !!s.crouch });

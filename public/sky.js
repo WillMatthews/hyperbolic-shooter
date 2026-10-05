@@ -13,7 +13,7 @@
 // the ideal point c + t instead would be "truer" in H but smears stars into
 // blobs far from the origin.
 
-import { mul, pos } from './geom.js';
+import { mulInto, posInto } from './geom.js';
 import { gl, program, R } from './render.js';
 
 const VS = `#version 300 es
@@ -66,16 +66,19 @@ const f9 = new Float32Array(9);
 const lum = (c) => 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
 
 // Camera-space "up": the floor normal at camera point c, carried by V.
-export function skyUp(sp, C, V) {
-  const c = [C[12], C[13], C[14], C[15]];
-  let u = [0, 1, 0, 0];
+const sc4 = [0, 0, 0, 0], su = [0, 0, 0, 0], sq = [0, 0, 0, 0], sv = [0, 0, 0], sR = new Float64Array(16), sT = new Float64Array(16);
+export function skyUp(sp, C, V, out = [0, 0, 0]) {
+  const c = posInto(sc4, C), u = su;
+  u[0] = 0; u[1] = 1; u[2] = 0; u[3] = 0;
   if (sp.K !== 0) {
     const g = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + sp.sig * c[3] * c[3];
-    u = u.map((x, i) => x - (c[1] / g) * c[i]);
+    for (let i = 0; i < 4; i++) u[i] -= (c[1] / g) * c[i];
   }
-  const q = sp.apply(V, u), n = Math.hypot(q[0], q[1], q[2]) || 1;
-  return [q[0] / n, q[1] / n, q[2] / n];
+  const q = sp.applyInto(sq, V, u), n = Math.hypot(q[0], q[1], q[2]) || 1;
+  out[0] = q[0] / n; out[1] = q[1] / n; out[2] = q[2] / n;
+  return out;
 }
+const upBuf = [0, 0, 0];
 
 // Paint world view v's sky as seen from camera frame C (V = inv(C)), writing
 // far depth. Respects whatever stencil test is active.
@@ -85,11 +88,11 @@ export function drawSky(v, C, V) {
   gl.useProgram(SKY.p);
   gl.uniform2fv(U.uProj, R.proj);
   gl.uniform2f(U.uRes, gl.drawingBufferWidth, gl.drawingBufferHeight);
-  gl.uniform3fv(U.uUp, skyUp(v.sp, C, V));
+  gl.uniform3fv(U.uUp, skyUp(v.sp, C, V, upBuf));
   gl.uniform3fv(U.uGround, W.ground);
   gl.uniform3fv(U.uSky, W.sky);
   gl.uniform3fv(U.uZenith, W.zenith);
-  const Rot = mul(v.sp.inv(v.sp.transl(v.sp.log(pos(C)))), C);
+  const Rot = mulInto(sR, v.sp.invInto(sT, v.sp.translInto(sT, v.sp.logInto(sv, posInto(sc4, C)))), C);
   for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) f9[c * 3 + r] = Rot[c * 4 + r];
   gl.uniformMatrix3fv(U.uRot, false, f9);
   // stars only on dark skies, and not in S where there is no infinity

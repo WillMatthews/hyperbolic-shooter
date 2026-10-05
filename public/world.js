@@ -1,12 +1,21 @@
 // A world's static content: geometry, tiling, layout and GPU meshes.
 // One WorldView per geometry, built lazily and cached (portals need several).
 
-import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos } from './geom.js';
+import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, mulInto, pos, posInto } from './geom.js';
 import { layout, PLAYER, PICKUP, PORTAL, ITEMS, BARREL } from './shared.js';
-import { Builder, draw, R } from './render.js';
+import { Builder, draw, opts, R } from './render.js';
 
 const WHITE = [1, 1, 1];
+// per-frame scratch (the draw paths below allocate nothing)
+const Q = new Float64Array(16), F = new Float64Array(16), G = new Float64Array(16), T = new Float64Array(16), Q4 = [0, 0, 0, 0];
+const NO_OPTS = Object.freeze({});
+const tintA = [0, 0, 0], tintB = [0, 0, 0];
+const O_OUTLINE = opts({ mat: 'outline' }), O_AVATAR = opts({ mat: 'avatar' });
+const O_METAL1 = opts({ cull: 1, mat: 'metal' }), O_METAL2 = opts({ cull: 2, mat: 'metal' }), O_METAL0 = opts({ cull: 0, mat: 'metal' });
+const O_GLOW2 = opts({ cull: 2, glow: 1 }), O_GLOW0C = opts({ cull: 0, glow: 1 }), O_GLOW1C = opts({ cull: 1, glow: 1 });
+const O_STONE1 = opts({ cull: 1, mat: 'stone' }), O_STONE0 = opts({ cull: 0, mat: 'stone' });
 const STONE = [0.42, 0.38, 0.48];
+const scaled = (o, c, k, k2 = 1) => { o[0] = c[0] * k * k2; o[1] = c[1] * k * k2; o[2] = c[2] * k * k2; return o; };
 
 // A portal's signature colour: the destination's sky if it is bright enough,
 // else its first palette colour, normalised so the brightest channel is 1.
@@ -35,12 +44,14 @@ export class WorldView {
   // A player: an emissive outline hull a few pixels wide at any range (capped
   // near the body's size), then the body with its glowing band and visor.
   // crouch picks the squat mesh; glow (0..1) is the hit-flinch flash
-  drawAvatar(M, rgb, { crouch = false, glow = 0 } = {}) {
-    const sp = this.sp, sc = this.W.scale, Q = mul(R.V, M), mesh = crouch ? this.meshes.avatarCrouch : this.meshes.avatar;
-    const d = sp.dist([Q[12], Q[13], Q[14], Q[15]], ORIGIN);
-    const w = Math.min(0.06 * sc, Math.max(0.007 * sc, 0.004 * Math.abs(sp.S(d))));
-    draw(mesh, M, rgb, { mat: 'outline', hull: w, hullC: this.hullC });
-    draw(mesh, M, rgb, { mat: 'avatar', glow });
+  drawAvatar(M, rgb, { crouch = false, glow = 0 } = NO_OPTS) {
+    const sp = this.sp, sc = this.W.scale, mesh = crouch ? this.meshes.avatarCrouch : this.meshes.avatar;
+    const d = sp.dist(posInto(Q4, mulInto(Q, R.V, M)), ORIGIN);
+    O_OUTLINE.hull = Math.min(0.06 * sc, Math.max(0.007 * sc, 0.004 * Math.abs(sp.S(d))));
+    O_OUTLINE.hullC = this.hullC;
+    draw(mesh, M, rgb, O_OUTLINE);
+    O_AVATAR.glow = glow;
+    draw(mesh, M, rgb, O_AVATAR);
   }
 
   buildMeshes() {
@@ -213,14 +224,16 @@ export class WorldView {
     const { T, W, meshes } = this;
     const cull = W.K <= 0 ? 1 : 0;
     for (const t of T.tiles) {
-      draw(meshes.tile, t.M, W.palette[t.color], { lines: 1, cull: cull && T.r, mat: 'floor', ao: { wall: t.wallMask, tower: t.tower } });
-      if (t.wallMask) draw(meshes.walls.get(t.wallMask), t.M, WHITE, { cull: cull && T.r, mat: 'stone' });
+      t.dopt ||= opts({ lines: 1, cull: cull && T.r, mat: 'floor', ao: { wall: t.wallMask, tower: t.tower } });
+      draw(meshes.tile, t.M, W.palette[t.color], t.dopt);
+      if (t.wallMask) draw(meshes.walls.get(t.wallMask), t.M, WHITE, (t.wopt ||= opts({ cull: cull && T.r, mat: 'stone' })));
     }
-    for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull, mat: 'metal' });
-    for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2, mat: 'metal' });
-    for (const m of meshes.towers) draw(meshes.towerGlow, m, this.accent, { cull: cull * 2, glow: 1 });
+    for (const c of T.corners) draw(meshes.pillar, c, WHITE, cull ? O_METAL1 : O_METAL0);
+    for (const m of meshes.towers) draw(meshes.tower, m, WHITE, cull ? O_METAL2 : O_METAL0);
+    for (const m of meshes.towers) draw(meshes.towerGlow, m, this.accent, cull ? O_GLOW2 : O_GLOW0C);
     const g = 0.75 + 0.25 * Math.sin(performance.now() / 160);
-    for (const p of this.L.pads) draw(meshes.pad, p.M, [1, 0.55 * g + 0.3, 0.2 * g], { glow: 1, cull });
+    tintA[0] = 1; tintA[1] = 0.55 * g + 0.3; tintA[2] = 0.2 * g;
+    for (const p of this.L.pads) draw(meshes.pad, p.M, tintA, cull ? O_GLOW1C : O_GLOW0C);
     this.drawProps();
     this.drawPortals();
   }
@@ -235,9 +248,9 @@ export class WorldView {
       if (P.popAt) {
         const e = Math.min(1, (now - P.popAt) / 350);
         if (e >= 1) P.popAt = 0;
-        else M = mul(M, sp.trans(1, -((1 - e) ** 2) * BARREL.h * sc));
+        else M = mulInto(F, M, sp.transInto(T, 1, -((1 - e) ** 2) * BARREL.h * sc));
       }
-      draw(P.mesh, M, WHITE, { cull: P.rad + 0.1 * sc, mat: P.mat });
+      draw(P.mesh, M, WHITE, (P.dopt ||= opts({ cull: P.rad + 0.1 * sc, mat: P.mat })));
     }
   }
 
@@ -246,9 +259,9 @@ export class WorldView {
   drawPortals() {
     const { meshes } = this, cull = this.W.K <= 0 ? 1 : 0, film = R.clip || R.sign < 0;
     for (const p of this.L.portals) {
-      draw(meshes.arch, p.P, WHITE, { cull, mat: 'stone' });
-      draw(meshes.rim, p.P, p.glow, { glow: 1, cull });
-      if (film && p !== R.skip) draw(meshes.opening, p.P, p.film, { glow: 1, cull });
+      draw(meshes.arch, p.P, WHITE, cull ? O_STONE1 : O_STONE0);
+      draw(meshes.rim, p.P, p.glow, cull ? O_GLOW1C : O_GLOW0C);
+      if (film && p !== R.skip) draw(meshes.opening, p.P, p.film, cull ? O_GLOW1C : O_GLOW0C);
     }
   }
 
@@ -256,20 +269,25 @@ export class WorldView {
   // a weapon's item model {body, glow, rgb} (weapons.js owns the gun shapes).
   drawPickups(avail, t, gun) {
     if (!avail) return;
-    const { sp, W, meshes: m } = this, sc = W.scale, cull = { cull: 0.3 * sc };
+    const { sp, W, meshes: m } = this, sc = W.scale;
+    const o = (this.pickOpts ||= { c: opts({ cull: 0.3 * sc }), g: opts({ glow: 1, cull: 0.3 * sc }), m: opts({ cull: 0.3 * sc, mat: 'metal' }) });
     for (const s of this.L.pickups) {
       if (!avail[s.id]) continue;
       const it = ITEMS[s.kind], g = 0.85 + 0.15 * Math.sin(t * 5 + s.id), rgb = itemRGB(s.kind);
-      draw(m.base, s.M, rgb.map((x) => x * g * 0.8), { glow: 1, ...cull });
+      draw(m.base, s.M, scaled(tintA, rgb, g, 0.8), o.g);
       const h = ((it.type === 'weapon' ? 0.17 : 0.2) + 0.03 * Math.sin(t * 2.4 + s.id)) * sc;
-      const F = mul(mul(s.M, sp.trans(1, h)), sp.rot(0, 2, t * 1.6 + s.id));
-      if (it.type === 'health') draw(s.kind === 'mh' ? m.mega : m.orb, mul(F, sp.rot(1, 2, 0.35)), s.kind === 'mh' ? [g, g, 1] : [g, 1, g], { glow: 1, ...cull });
-      else if (it.type === 'armor') draw(m.jacket, F, rgb.map((x) => x * (0.9 + 0.2 * g)), cull);
-      else if (it.type === 'ammo') { draw(m.ammo, F, WHITE, { ...cull, mat: 'metal' }); draw(m.ammoGlow, F, rgb.map((x) => x * g), { glow: 1, ...cull }); }
+      mulInto(F, mulInto(F, s.M, sp.transInto(T, 1, h)), sp.rotInto(T, 0, 2, t * 1.6 + s.id));
+      if (it.type === 'health') {
+        tintB[0] = g; tintB[1] = s.kind === 'mh' ? g : 1; tintB[2] = s.kind === 'mh' ? 1 : g;
+        draw(s.kind === 'mh' ? m.mega : m.orb, mulInto(G, F, sp.rotInto(T, 1, 2, 0.35)), tintB, o.g);
+      } else if (it.type === 'armor') draw(m.jacket, F, scaled(tintB, rgb, 0.9 + 0.2 * g), o.c);
+      else if (it.type === 'ammo') { draw(m.ammo, F, WHITE, o.m); draw(m.ammoGlow, F, scaled(tintB, rgb, g), o.g); }
       else {
-        const gm = gun(this, it.wep), G = mul(F, sp.trans(2, gm.mid));
-        draw(gm.body, G, WHITE, cull);
-        draw(gm.glow, G, [g, g, g], { glow: 1, ...cull });
+        const gm = gun(this, it.wep);
+        mulInto(G, F, sp.transInto(T, 2, gm.mid));
+        draw(gm.body, G, WHITE, o.c);
+        tintB[0] = tintB[1] = tintB[2] = g;
+        draw(gm.glow, G, tintB, o.g);
       }
     }
   }
@@ -392,7 +410,9 @@ function buildProp(sp, sc, P) {
 
 // an item's signature colour (base glow, armour tint, minimap)
 const WEP_RGB = { mg: [1, 0.78, 0.3], sg: [1, 0.45, 0.25], rl: [1, 0.3, 0.2], lg: [0.55, 0.75, 1], rg: [0.35, 0.95, 1] };
-export function itemRGB(kind) {
+const rgbCache = new Map();
+export const itemRGB = (kind) => rgbCache.get(kind) || (rgbCache.set(kind, rgbOf(kind)), rgbCache.get(kind));
+function rgbOf(kind) {
   const it = ITEMS[kind];
   if (kind === 'mh') return [0.35, 0.55, 1];
   if (kind === 'ra') return [1, 0.25, 0.18];
