@@ -7,6 +7,11 @@ export function setVolume(v) { volume = v; }
 
 const SPECS = {
   shot: ['square', 880, 220, 0.08, 0.06],
+  rifle: ['square', 880, 220, 0.08, 0.06],
+  scatter: ['sawtooth', 420, 50, 0.22, 0.13],
+  rocket: ['triangle', 90, 520, 0.32, 0.16],
+  rail: ['sine', 2600, 90, 0.5, 0.16],
+  swap: ['triangle', 300, 520, 0.06, 0.05],
   hit: ['triangle', 600, 1200, 0.1, 0.12],
   hurt: ['sawtooth', 200, 60, 0.2, 0.15],
   boom: ['sawtooth', 160, 30, 0.35, 0.15],

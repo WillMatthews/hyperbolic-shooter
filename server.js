@@ -10,7 +10,7 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { WORLDS, Space, ORIGIN, buildTiling, mul, pos } from './public/geom.js';
-import { layout, MAX_DMG, DRONE, PLAYER } from './public/shared.js';
+import { layout, MAX_DMG, DRONE, PLAYER, WEAPONS } from './public/shared.js';
 
 const PORT = +process.env.PORT || 8080;
 const ROOT = fileURLToPath(new URL('./public/', import.meta.url));
@@ -206,6 +206,14 @@ wss.on('connection', (ws) => {
       case 'shot':
         if (worlds[msg.w] && Array.isArray(msg.frames) && msg.frames.length <= 16 && msg.frames.every(validM))
           broadcast({ t: 'shot', id: me.id, w: msg.w, wep: String(msg.wep), frames: msg.frames, bid: String(msg.bid) }, me.id);
+        break;
+      case 'boom':
+        if (worlds[msg.w] && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite))
+          broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: String(msg.bid), wep: 'rocket' }, me.id);
+        break;
+      case 'rail':
+        if (worlds[msg.w] && validM(msg.b))
+          broadcast({ t: 'rail', id: me.id, w: msg.w, b: msg.b, len: Math.max(0, Math.min(+msg.len || 0, WEAPONS.rail.range * WORLDS[msg.w].scale)), bid: String(msg.bid) }, me.id);
         break;
       case 'hit': onHit(me, msg); break;
       case 'npc': onNpcHit(me, msg); break;
