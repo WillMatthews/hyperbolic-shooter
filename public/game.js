@@ -9,6 +9,9 @@ import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, ann
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
 import { initSettings, refreshMenu } from './menu.js';
+import * as lobby from './lobby.js';
+import { initSpectate, resetSpectate, updateSpectate, spectateCamera, cycle as specCycle, toggleFree, S as spec, hiddenId, label as specLabel, target as specTarget } from './spectate.js';
+import { applyRules, rulesOf, INF_AMMO } from './modes.js';
 import { initAnnouncer, onAnnounce, setAnnouncer, joined, announcerDebug } from './announcer.js';
 import { pmove, applyKnock, speedQu } from './movement.js';
 import { createClock, sample, trim, lean, r6 } from './netcode.js';
@@ -32,6 +35,7 @@ let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
 const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
+const FOLLOW_T = 2.5;                       // s after the death cam, watching, before respawning anyway
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
 let protT = 0;                              // spawn protection left
 let localHitT = 0;                          // last local hit marker (dedupes the server's 'hc')
@@ -59,6 +63,7 @@ function respawn() {
   me.M = view.randomSpawn();
   me.y = 0; me.vy = 0; me.pitch = 0;
   me.dead = false; death = null;
+  resetSpectate();
   protT = SPAWN_PROT;
   hud.hideDeath();
   hud.clearHurts();
@@ -109,7 +114,7 @@ function connect() {
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   $('status').textContent = 'connecting…';
   ws.onopen = () => {
-    ws.send(JSON.stringify({ t: 'join', name: myName, w: me.w }));
+    ws.send(JSON.stringify({ t: 'join', name: myName }));
     $('status').textContent = 'online';
   };
   ws.onclose = () => { $('status').textContent = 'disconnected — reload to rejoin'; };
@@ -122,11 +127,31 @@ const net = (msg) => {
 };
 const geoOf = (w) => WORLDS[w] && { sp: getWorld(w).sp, sc: WORLDS[w].scale };
 
+// messages that make sense before I'm in the match
+const LOBBY_MSGS = new Set(['welcome', 'lobby', 'spawn', 'spectate', 'chat', 'feed', 'pong']);
 function onMsg(msg) {
+  if (!me && !LOBBY_MSGS.has(msg.t)) return;
   switch (msg.t) {
     case 'welcome':
       myId = msg.id; myColor = msg.color;
-      joined();
+      lobby.refresh();
+      break;
+    case 'lobby': {
+      const prev = lobby.onLobby(msg);
+      myColor = lobby.M.clients.find((c) => c.id === myId)?.color || myColor;
+      onPhase(prev);
+      break;
+    }
+    case 'spawn':
+      applyRules(msg.settings);
+      play(msg.w);
+      break;
+    case 'spectate':
+      spectate();
+      break;
+    case 'chat':
+      lobby.onChat(msg);
+      if (me) hud.addFeed({ text: `${msg.name}: ${msg.text}` });
       break;
     case 'snap': {
       // spatial state goes into a per-player buffer, rendered interpolated (see interpolate())
@@ -222,12 +247,20 @@ addEventListener('keydown', (e) => {
   if (e.code === 'Tab') e.preventDefault();
   if (document.activeElement?.tagName === 'INPUT') return;
   if (e.code === 'Backquote' && !e.repeat) hud.toggleSpeedo();
+  if (me && playing && !e.repeat && (me.spec || (me.dead && me.deadT <= 0))) {
+    if (e.code === 'Space') specCycle(1, !me.spec);
+    if (me.spec && e.code === 'KeyV') toggleFree();
+    if (e.code === 'KeyF') spec.eye = !spec.eye;
+  }
   keys.add(e.code);
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
 addEventListener('blur', () => { keys.clear(); firing = false; });
 canvas.addEventListener('mousedown', (e) => {
-  if (e.button !== 0 || !playing || me.dead) return;
+  if (e.button !== 0 || !playing || document.pointerLockElement !== canvas) return;
+  if (me.spec) return void specCycle(1);
+  if (me.dead) { if (me.deadT <= 0) respawn(); return; }
+  if (lobby.frozen()) return;
   firing = true;
   if (me.fireT <= 0) fire();
 });
@@ -243,6 +276,7 @@ addEventListener('mousemove', (e) => {
 
 function camera() {
   const sp = view.sp;
+  if (me.spec || (me.dead && me.deadT <= 0)) { const C = spectateCamera(!me.spec); if (C) return C; }
   if (death) return deathCamera();
   return mul(mul(me.M, sp.trans(1, view.dim.eye + me.y)), sp.rot(1, 2, me.pitch));
 }
@@ -306,10 +340,10 @@ function interpolate(r, t) {
 // Input → movement.js (Q3 pmove). Runs without input while the menu is up so
 // you still fall and slide to a stop.
 function move(dt) {
-  const sp = view.sp, on = (k) => playing && keys.has(k);
+  const sp = view.sp, on = (k) => playing && !lobby.frozen() && keys.has(k);
   const turn = (on('ArrowRight') ? 1 : 0) - (on('ArrowLeft') ? 1 : 0);
   if (turn) me.M = mul(me.M, sp.rot(0, 2, turn * 2.2 * dt));
-  const cmd = playing && {
+  const cmd = playing && !lobby.frozen() && {
     fwd: (on('KeyW') || on('ArrowUp') ? 1 : 0) - (on('KeyS') || on('ArrowDown') ? 1 : 0),
     side: (on('KeyD') ? 1 : 0) - (on('KeyA') ? 1 : 0),
     jump: on('Space'),
@@ -325,14 +359,20 @@ function move(dt) {
 
 function update(dt) {
   const w0 = me.w, p0 = pos(me.M);
-  if (me.dead) {
+  const only = lobby.M.phase !== 'lobby' && rulesOf(lobby.M.settings).only;
+  if (only) me.ammo[only] = INF_AMMO;
+  if (me.spec) updateSpectate(dt, playing ? keys : new Set(), false);
+  else if (me.dead) {
+    // the death cam, then watch a player here until a click (or FOLLOW_T)
     me.deadT -= dt;
     updateDeathCam(dt);
-    hud.deathCountdown(me.deadT);
-    if (me.deadT <= 0) respawn();
+    if (me.deadT <= 0) updateSpectate(dt, new Set(), true);
+    const r = me.deadT <= 0 && specTarget(true);
+    hud.deathCountdown(me.deadT, me.deadT <= 0 && `${r ? `watching ${r.name} · ` : ''}click to respawn (${Math.max(0, FOLLOW_T + me.deadT).toFixed(1)})`);
+    if (me.deadT <= -FOLLOW_T) respawn();
   } else {
     move(dt);
-    if (playing && firing && me.fireT <= 0) fire();
+    if (playing && firing && me.fireT <= 0 && !lobby.frozen()) fire();
   }
   protT = Math.max(0, protT - dt);
   hud.shield(protT > 0 ? 0.35 + 0.65 * protT / SPAWN_PROT : 0);
@@ -359,7 +399,7 @@ function update(dt) {
 
   // after the state, so the server judges the pickup from where we are now
   pickT -= dt;
-  const pk = pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M, (kind) => useful(me, kind)) : -1;
+  const pk = pickT <= 0 && !me.dead && !me.spec ? view.pickupNear(pickups[me.w], me.M, (kind) => useful(me, kind)) : -1;
   if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.25; }
 }
 
@@ -369,7 +409,7 @@ function sendState(dt) {
   if (!ws || ws.readyState !== 1) return;
   sendT += dt;
   const s = JSON.stringify({ t: 's', w: me.w, m: lean(me.M), pitch: r6(me.pitch), y: r6(me.y), wep: me.wep, dead: me.dead });
-  if (sendT >= 0.1 || (s !== lastSent && sendT >= 1 / 60 - 0.002)) { ws.send(s); lastSent = s; sendT = 0; }
+  if (me.spec) { /* not in the match: pings only */ } else if (sendT >= 0.1 || (s !== lastSent && sendT >= 1 / 60 - 0.002)) { ws.send(s); lastSent = s; sendT = 0; }
   // clock sync: a burst of pings at first, then one every 2 s
   if ((pingT -= dt) <= 0) { pingT = pings++ < 6 ? 0.25 : 2; net({ t: 'ping', c: performance.now() }); }
 }
@@ -383,9 +423,10 @@ function renderWorld(v, V, sign, clip = null) {
   beginPass(v, V, sign, clip);
   v.drawStatic();
   const m = v.meshes, sp = v.sp, sc = v.W.scale;
-  for (const r of remotes.values())
-    if (r.M && r.w === v.key && !r.dead) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
-  if (sign < 0 && v === view && !clip && !me.dead) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
+  const hide = (me.spec || me.dead) && hiddenId();
+  for (const [id, r] of remotes)
+    if (r.M && r.w === v.key && !r.dead && id !== hide) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
+  if (sign < 0 && v === view && !clip && !me.dead && !me.spec) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
   v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   drawWeaponFx(v);
@@ -403,7 +444,7 @@ function render() {
   drawSky(view, C, V);
   for (const sign of W.K > 0 ? [1, -1] : [1]) renderWorld(view, V, sign);
   renderPortals(view, C, V, renderWorld);
-  drawWeapons();
+  if (!me.spec) drawWeapons();
   drawHUD(C);
 }
 
@@ -485,7 +526,7 @@ function drawHUD(C) {
   drawMinimap();
   hud.drawStats(me, myName);
   hud.speedo(speedQu(view, me));
-  hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead);
+  hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead || me.spec);
   const sp = view.sp, sc = view.W.scale;
   hud.drawDamageNumbers(hudDt, me.w, (p) => toScreen(sp.apply(V, p)));
   hudDt = 0;
@@ -500,9 +541,15 @@ function drawHUD(C) {
   portalTags(view, V, tag);
   flushTags();
 
-  const show = keys.has('Tab');
-  hud.drawScores(show, show ? [{ name: myName, color: myColor, score: me.score, kills: me.kills, deaths: me.deaths, w: me.w, me: true }, ...remotes.values()] : []);
+  const mine = me.spec ? [] : [{ id: myId, name: myName, color: myColor, score: me.score, kills: me.kills, deaths: me.deaths, w: me.w, me: true }];
+  const show = keys.has('Tab') || lobby.M.phase === 'countdown';
+  hud.drawScores(show, show ? [...mine, ...remotes.values()] : []);
+  lobby.drawMatchHud([...mine, ...[...remotes].map(([id, r]) => ({ id, name: r.name, color: r.color, score: r.score }))], me.spec ? 0 : myId);
+  const sl = me.spec || (me.dead && me.deadT <= 0) ? specLabel(!me.spec) : '';
+  if (sl !== specHtml) { specHtml = sl; $('spectating').innerHTML = sl && `${sl}${me.spec ? '<small>click / Space next player · V free-fly · F eye / chase · Esc menu</small>' : ''}`; }
+  $('clickhint').style.display = playing && document.pointerLockElement !== canvas ? 'block' : 'none';
 }
+let specHtml = '';
 
 let flashT = 0;
 function flash(a, col = '#ff2a2a') { $('flash').style.background = `radial-gradient(transparent 40%, ${col})`; $('flash').style.opacity = a; clearTimeout(flashT); flashT = setTimeout(() => ($('flash').style.opacity = 0), 120); }
@@ -512,26 +559,74 @@ function flash(a, col = '#ff2a2a') { $('flash').style.background = `radial-gradi
 try { myName = localStorage.getItem('hypo-name') || ''; } catch { /* storage blocked */ }
 $('name').value = myName;
 
-function start(key) {
+// Name → lobby (the server's 'lobby' state drives the rest: see onPhase).
+function enterLobby() {
   myName = $('name').value.trim().slice(0, 16) || 'anon';
   try { localStorage.setItem('hypo-name', myName); } catch { /* storage blocked */ }
-  if (!me) { newPlayer(key); connect(); }
-  else if (me.w !== key) enterWorld(key);
+  $('menu').classList.add('joined');
+  $('me-name').textContent = myName;
+  if (!ws) connect();
+}
+$('enter').onclick = enterLobby;
+$('name').addEventListener('keydown', (e) => { if (e.key === 'Enter') enterLobby(); });
+
+// The server put me in the match (countdown start, or joining one) in world w.
+function play(w) {
+  if (!me) newPlayer(w);
+  else { me.spec = false; if (me.w !== w) enterWorld(w); respawn(); }
+  me.score = me.kills = me.deaths = 0;
+  if (lobby.M.phase === 'live') joined(); // "Prepare… Fight!" for a late joiner
   resume();
 }
+function spectate() {
+  if (!me) newPlayer(lobby.M.world || 'E');
+  me.spec = true; me.dead = false; death = null; firing = false;
+  hud.hideDeath();
+  resetSpectate();
+  resume();
+}
+// Back to the lobby screen: drop the world.
+function leaveGame() {
+  me = null; view = null;
+  remotes.clear(); bullets = []; clearFx(); death = null;
+  playing = false; wantPlay = false; firing = false;
+  if (document.pointerLockElement) document.exitPointerLock();
+  document.body.classList.remove('playing', 'spec');
+  hud.hideDeath();
+  showMenu();
+}
+// lobby state changed: follow my role and the phase
+function onPhase(prev) {
+  const role = lobby.myRole(), ph = lobby.M.phase;
+  if (me && role === 'lobby') return leaveGame();
+  if (me) document.body.classList.toggle('spec', !!me.spec);
+  if (ph === 'intermission' && prev !== 'intermission' && me) {
+    // freeze; the results screen takes over (mouse free to scroll it)
+    playing = false; wantPlay = false; firing = false;
+    if (document.pointerLockElement) document.exitPointerLock();
+    $('menu').style.display = 'none';
+  }
+  if (!me) showMenu();
+}
+function showMenu() {
+  $('menu').style.display = 'flex';
+  refreshMenu(lobby.pickWorld);
+}
+
 const lock = () => { try { canvas.requestPointerLock?.()?.catch?.(() => {}); } catch { /* needs a gesture */ } };
 function resume() {
+  if (!me || lobby.M.phase === 'intermission') return;
   wantPlay = true;
   $('menu').style.display = 'none';
   document.body.classList.add('playing');
   playing = true;
   lock();
 }
-$('resume').onclick = resume;
 canvas.addEventListener('click', () => { if (playing && document.pointerLockElement !== canvas) lock(); });
+$('clickhint').addEventListener('click', () => { if (playing) lock(); });
 document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement === canvas) return;
-  if (wantPlay) { playing = false; wantPlay = false; firing = false; $('resume').style.display = 'inline-block'; $('menu').style.display = 'flex'; document.body.classList.remove('playing'); refreshMenu(start); }
+  if (wantPlay) { playing = false; wantPlay = false; firing = false; document.body.classList.remove('playing'); showMenu(); }
 });
 
 let last = performance.now();
@@ -553,14 +648,26 @@ else {
     knock: (from, strength) => applyKnock(view, me, from, strength),
     serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(),
   });
-  refreshMenu(start);
+  initSpectate({ get me() { return me; }, get view() { return view; }, remotes, enterWorld });
+  lobby.initLobby({ myId: () => myId, net, inGame: () => !!me, world: () => me?.w, resume });
+  refreshMenu(lobby.pickWorld);
+  // ?world=K (testing): straight into the lobby, ready, and start in K if host
   const auto = new URLSearchParams(location.search).get('world');
-  if (auto && WORLDS[auto]) start(auto);
+  if (auto && WORLDS[auto]) {
+    enterLobby();
+    const t = setInterval(() => {
+      if (!lobby.M.clients.length) return;
+      clearInterval(t);
+      if (lobby.isHost()) net({ t: 'settings', s: { world: auto } });
+      if (lobby.M.phase === 'lobby') net({ t: 'ready', on: true });
+      else net({ t: 'play', w: auto });
+    }, 100);
+  }
   requestAnimationFrame(frame);
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+window.hypo = { lobby: lobby.M, spec, clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me) }),
   knock: (from, strength) => applyKnock(view, me, from, strength),
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };

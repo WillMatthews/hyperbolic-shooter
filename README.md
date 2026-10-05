@@ -60,6 +60,35 @@ You spawn Quake 3 style with the **machinegun and 100 bullets**, nothing else; e
 
 The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, default 100°, master volume), saved in your browser, and each world card shows who is playing there right now.
 
+Dead (after the death cam) or spectating: click / `Space` next player, `V` free-fly (`WASD`, `E`/`Q` up/down, `Shift` faster), `F` eye / chase cam.
+
+## Lobby and match flow
+
+After entering a name you land in the **lobby**: players with ready ticks (♛ = host), a colour picker (colours are unique), the match settings, a chat box, the five worlds as start-world cards, and **READY**. The first human in is the host and the only one who can change settings, press **Start now** or kick bots; when the host leaves, the longest-connected human takes over. An empty server resets the settings.
+
+| Setting | Default | |
+|---|---|---|
+| mode | Free for all | `ffa` or `instagib` (team modes slot into `MODES` in `public/modes.js` later) |
+| frag limit | 20 | 0 = none |
+| time limit | 10 min | 0 = none |
+| start world | random | everyone spawns there |
+| bots / bots per world / skill | on / 2 / `HYPO_BOT_SKILL` (2) | bots join every world a human plays in; skill 1–5 is Q3's I Can Win … Nightmare! |
+| items | on | instagib forces them off |
+
+The match (`match.js`) runs **lobby → countdown → live → intermission → lobby**, one match across every world:
+
+- **Countdown** (5 s): starts when every human who isn't sitting out is ready (min. one), or when the host presses Start. Everyone spawns in the start world, frozen (you can look around); "Prepare… 3, 2, 1, Fight!". Scores, sprees and first blood reset.
+- **Live**: the HUD shows the time left and the frag lead ("Leader: X 14 · You 11"); the announcer calls 1 minute, 30 seconds and 10…1. A frag is 1 point, a suicide −1 (Q3). The match ends when someone reaches the frag limit or time runs out.
+- **Intermission** (12 s): frozen; a podium for the top three and the full scoreboard (score, K/D, best spree, accuracy per weapon: hitscan pellets that hit, rockets that damaged someone). The winner hears `winner`, the last of three or more `last_place`, the rest `lost_match`. Then **everyone goes back to the lobby un-readied** — no auto-restart, so settings and colours can change between matches.
+- **Joining late**: the lobby shows the running match (scoreboard, time left) with **Join match** (or click a world card to join there) and **Spectate**. In a match, `Esc` opens the same screen with Resume / Spectate (or Join match) and, for the host, ✕ to kick a bot (it stays gone for that match).
+- **Sit this one out** in the lobby makes you a spectator when the match starts.
+
+**Instagib**: railgun only with infinite slugs, a 1.1 s rail cooldown, any rail hit from another player kills (armour or not), no items; the server rejects every other weapon.
+
+**Spectators** get snapshots but aren't in them, so they can't be hit and can't shoot. They follow a player with a chase cam behind and above that player's interpolated eye (or at the eye, `F`), moving to the player's world, or free-fly. The dead get the same follow cam (players in their own world) once the death cam ends, and respawn on a click or after 2.5 s more.
+
+`?world=K` in the URL enters the lobby with your saved name and readies up (the host also picks K) — or joins a running match in K.
+
 ## Movement
 
 `public/movement.js` is Quake 3's pmove on a curved floor, with 1 player unit ≈ 165 Quake units (qu):
@@ -100,17 +129,17 @@ The Unreal Tournament announcer. The server (`announcer.js`, called once from `d
 
 Bots earn them too (only the broadcast ones are heard). Rocket booms carry `far` (path length) and `ported` for the specials; hitscan uses the lag-compensated ray distance.
 
-The client (`public/announcer.js`) plays one clip at a time through the master volume, ducking the other sounds: multi-kills before sprees before first blood before the rest, your own before other people's, anything waiting over 2.5 s dropped, and a newer multi-kill or spree replaces a queued one (a double then a multi plays just the multi). Your own events show big centred text; other people's sprees a smaller line. "Prepare… Fight!" plays once when you join. Settings → **announcer** turns it all off.
+The client (`public/announcer.js`) plays one clip at a time through the master volume, ducking the other sounds: multi-kills before sprees before first blood before the rest, your own before other people's, anything waiting over 2.5 s dropped, and a newer multi-kill or spree replaces a queued one (a double then a multi plays just the multi). Your own events show big centred text; other people's sprees a smaller line. Match-flow calls (`prepare`, `cd3`…`cd1`, `fight`, `cd1min`, `cd30sec`, `cd10`…`cd1`, `winner`, `lost_match`, `last_place`) come with `sys: true`: top priority, audio only (the HUD has the text). A late joiner hears "Prepare… Fight!". Settings → **announcer** turns it all off.
 
-**Custom clips**: drop files named after the keys (`rampage.wav`, `double_kill.ogg`, …, `.wav`/`.ogg`/`.mp3`) into `public/sfx/announcer-custom/` (gitignored). The server lists that folder at `GET /sfx/announcer-custom/`; a custom clip replaces the generated `public/sfx/announcer/<key>.mp3`, any missing key falls back to it, and `prepare` plays only if you supply it. Clips are fetched and decoded on the first click or key press; `hypo.announcer()` in the console shows which file each key uses.
+**Custom clips**: drop files named after the keys (`rampage.wav`, `double_kill.ogg`, …, `.wav`/`.ogg`/`.mp3`) into `public/sfx/announcer-custom/` (gitignored). The server lists that folder at `GET /sfx/announcer-custom/`; a custom clip replaces the generated `public/sfx/announcer/<key>.mp3`, any missing key falls back to it, and the match-flow keys (`prepare`, the countdowns, `winner`, …) play only if you supply them. Clips are fetched and decoded on the first click or key press; `hypo.announcer()` in the console shows which file each key uses.
 
 ## How it works
 
 - `public/geom.js` — shared math (client + server). Points are 4-vectors, isometries 4×4 matrices: hyperboloid model (K=−1), homogeneous coords (K=0), unit 3-sphere (K=+1). Builds the floor tiling by BFS over edge half-turns.
 - `public/weapons.js` — the arsenal: switching, hitscan tracing, rockets/splash, the first-person view models (walk bob, mouse sway) and the weapon bar. `public/fx.js` — transient weapon effects (tracers, rails, lightning, sparks, smoke, flashes).
-- `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings.
+- `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings. `public/lobby.js` — lobby, match HUD (clock, lead, countdown) and intermission screen. `public/spectate.js` — follow and free-fly cameras. `public/modes.js` — match settings and modes (shared).
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
-- `bots.js` — server-side bots (see below). `pickups.js` — item availability, what an item gives, armour absorption, decay. `announcer.js` — kill streaks and announcer events.
+- `bots.js` — server-side bots (see below). `pickups.js` — item availability, what an item gives, armour absorption, decay. `announcer.js` — kill streaks and announcer events. `match.js` — lobby, host, match phases, limits, accuracy.
 - `server.js` — static files + WebSocket rooms. Clients own their movement, victims report projectile hits (first report per bullet wins), hitscan hits are claimed by the shooter and checked with lag compensation; the server runs bots and score at 30 Hz.
 - `public/netcode.js` — shared by client and server: message rounding, geodesic interpolation, timeline sampling, the hitscan ray test and the client clock.
 
@@ -126,14 +155,14 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 
 ## Bots and pickups
 
-- **Bots** fill any world that has a human up to three combatants (one human → two bots) and leave when the humans do. They live in the player list (`bot: true`, no socket), so they show up in snapshots, the scoreboard and the kill feed like anyone else.
+- **Bots**: the lobby's *bots per world* join every world a human plays in, and leave when the humans do; none in the lobby. They live in the player list (`bot: true`, no socket), so they show up in snapshots, the scoreboard and the kill feed like anyone else.
 - Each 30 Hz tick a bot targets the nearest threat in its world: players or other bots (the current target counts 0.75× nearer so bots don't flicker between targets).
 - **Movement**: bots run the humans' Q3 pmove (`public/movement.js`, imported by the server; the portal geometry it needs lives in the DOM-free `public/portalgeo.js`), two substeps a tick, with the same sliding collision and jump pads. In a fight they circle-strafe holding 1–1.6 units of range, flip direction at irregular intervals, hop now and then, and side-step (sometimes with a jump) when the target's crosshair is on them. With nobody in range they roam bunny-hopping: jump held, strafe side flipped each hop, view turned into the strafe while airborne. A step into a portal opening is undone (bots stay in their world); a stalled bot flips its strafe or turns away.
 - **Weapons**: bots play by the same item rules (machinegun at spawn, ammo per shot). They pick by range — railgun far (> 2.6 units), lightning close (< 1.3), machinegun between, a rocket a quarter of the time at mid range — among the weapons they have ammo for, falling back to the next best. Machinegun and lightning fire in bursts.
 - **Items**: bots take whatever they walk over and can use, and every few seconds may head for something they want (a weapon they lack, armour, health when hurt — the mega above all — ammo when low), strafing towards it while still shooting; they give up on an item after 8 s.
 - **Aim**: deliberately human. The bot keeps a lagged estimate of the target — position and velocity filtered in its eye frame's log coordinates (geodesics from the eye are straight lines there), stored as world points so its own motion doesn't disturb them — so it tracks a steady strafe but overshoots every reversal. Its view turns toward that estimate at a capped angular rate and it holds fire while turning fast. Shots go along the view with noise that grows with the target's angular speed; the lightning gun's beam also wanders slowly; the railgun only fires after the view has been settled on target for a moment. Rockets lead by the flight time, aimed at the feet (better bots) or the body.
 - **Line of sight**: before firing, the bot samples the geodesic to its target (and the led aim line) against `solidAt`; if scenery is in the way it holds fire and advances/strafes instead, giving up on a target after 2.5 s blocked.
-- **Difficulty**: `HYPO_BOT_SKILL` 1–5 (Q3's I Can Win … Nightmare!, default 2 ≈ Hurt Me Plenty) picks a row of `LEVELS` in `bots.js` — reaction time, turn rate, estimate lags, aim noise, lightning wander, how steady before shooting, rail settle time, burst and pause lengths, hesitation after rail/rocket/shotgun shots, rocket frequency and feet-aiming, dodge and hop rates — with ±12 % jitter per bot. Measured against a scripted lone human in E (one bot, `HYPO_BOTS=2`, 150 s each; the "strafe" human runs pmove with Q3 A/D reversals every 0.25–0.7 s and the odd jump; items on; single runs, so ±30 %):
+- **Difficulty**: the lobby's bot skill 1–5 (Q3's I Can Win … Nightmare!; `HYPO_BOT_SKILL` sets the default, 2 ≈ Hurt Me Plenty) picks a row of `LEVELS` in `bots.js` — reaction time, turn rate, estimate lags, aim noise, lightning wander, how steady before shooting, rail settle time, burst and pause lengths, hesitation after rail/rocket/shotgun shots, rocket frequency and feet-aiming, dodge and hop rates — with ±12 % jitter per bot. Measured against a scripted lone human in E (one bot, 150 s each; the "strafe" human runs pmove with Q3 A/D reversals every 0.25–0.7 s and the odd jump; items on; single runs, so ±30 %):
 
   | | still: a kill every | strafing: a kill every | mg / lg / rg accuracy (still → strafing) |
   |---|---|---|---|
@@ -145,7 +174,7 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 
   Rockets do much of the damage to a passive target at every level (their splash is counted by the victim, not in these accuracies).
 - Hits: bot hitscan is resolved on the server against current positions (authoritative, no rewind) and relayed as `fire` for the visuals. Bot rockets are simulated on the server, sent as `shot`, and detonate with a `boom`; human victims work out their own splash from it (as for human rockets, `by` = bot id so bots score), bots in the blast are damaged by the server. A human's client reports its own projectiles hitting a bot as `{t:'npc', kind:'bot'}`. A dead bot is sent with `dead: true` for 2 s, then respawns with 1 s of protection.
-- Debug knobs: `HYPO_BOT_STATS=1` logs shots and hits per weapon and line-of-sight holds every 5 s; `HYPO_BOT_LEAD=0` turns leading off; `HYPO_BOTS=n` sets the people-per-world target (0 = no bots).
+- Debug knobs: `HYPO_BOT_STATS=1` logs shots and hits per weapon and line-of-sight holds every 5 s; `HYPO_BOT_LEAD=0` turns leading off.
 - **Item availability** is in the snapshot as `k: {world: [bool…]}`, one per `layout().pickups` site (see Items above).
 
 ## Audio

@@ -3,7 +3,8 @@
 // report hits on bots; hitscan shooters claim hits ('fire') which the server
 // checks against each victim rewound to the shooter's render time. The server
 // keeps score and inventories, runs the bots (bots.js) and items (pickups.js) and
-// relays a timestamped snapshot of everything at 30 Hz.
+// relays a timestamped snapshot of everything at 30 Hz. The lobby and the match
+// flow (countdown, limits, intermission, spectators) live in match.js.
 
 import http from 'node:http';
 import os from 'node:os';
@@ -12,12 +13,14 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
-import { layout, MAX_DMG, PLAYER, ARSENAL, newKit } from './public/shared.js';
+import { layout, MAX_DMG, PLAYER, ARSENAL } from './public/shared.js';
 import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
 import { setWorldLookup, portalEnd } from './public/portalgeo.js';
 import { createBots } from './bots.js';
 import { createPickups, absorb } from './pickups.js';
 import { createAnnouncer } from './announcer.js';
+import { createMatch, tally } from './match.js';
+import { kitFor, INF_AMMO } from './public/modes.js';
 
 const PORT = +process.env.PORT || 8080;
 const ROOT = fileURLToPath(new URL('./public/', import.meta.url));
@@ -42,7 +45,8 @@ const worlds = Object.fromEntries(
   }),
 );
 setWorldLookup((k) => worlds[k]);
-const players = new Map(); // id → player
+const clients = new Map(); // id → every connected human (match.js)
+const players = new Map(); // id → player in the match (humans and bots)
 const gone = new Set();    // bullet ids already claimed by a hit
 const booms = new Map();   // rocket bid → {far, ported, K}, for the announcer's specials
 let nextId = 1;
@@ -63,9 +67,14 @@ function record(p, ts) {
 // ---------------------------------------------------------------- messaging
 
 const send = (ws, msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+// game traffic goes to players and spectators; lobby traffic (toAll) to everyone
 const broadcast = (msg, except) => {
   const s = JSON.stringify(msg);
-  for (const p of players.values()) if (p.id !== except && p.ws?.readyState === 1) p.ws.send(s);
+  for (const c of clients.values()) if (c.id !== except && c.role !== 'lobby' && c.ws?.readyState === 1) c.ws.send(s);
+};
+const toAll = (msg) => {
+  const s = JSON.stringify(msg);
+  for (const c of clients.values()) if (c.ws?.readyState === 1) c.ws.send(s);
 };
 const feed = (text) => broadcast({ t: 'feed', text });
 const announcer = createAnnouncer({ players, send, broadcast, feed });
@@ -92,25 +101,30 @@ const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kill: { a: a 
 
 // info: what the shot knew, for the announcer (head, far, K, ported)
 function damage(victim, dmg, attacker, wep, info) {
-  if (dmg <= 0 || victim.hp <= 0 || victim.dead) return;
-  victim.hp -= absorb(victim, dmg); // armour first
+  if (dmg <= 0 || victim.hp <= 0 || victim.dead || !match.live() || !players.has(victim.id)) return;
+  const rules = match.rules();
+  if (rules.only && wep !== rules.only) return;
+  if (wep === 'rl' && attacker && attacker !== victim && Date.now() - (attacker.rlHitT || 0) > 100) { attacker.rlHitT = Date.now(); tally(attacker, 'rl', 0, 1); }
+  if (rules.oneHit && attacker && attacker !== victim) victim.hp = 0;
+  else victim.hp -= absorb(victim, dmg); // armour first
   if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', id: victim.id, kill: victim.hp <= 0, dmg: Math.round(dmg) });
   if (victim.hp > 0) return;
   victim.deaths++;
-  Object.assign(victim, newKit(), { invDirty: true }); // respawn with the Q3 loadout
+  Object.assign(victim, kitFor(match.settings), { invDirty: true }); // respawn with the mode's loadout
   victim.diedAt = Date.now();
   if (!victim.bot) victim.dead = true; // until its client says so
   if (victim.bot) bots.died(victim);
   if (attacker === victim) {
-    victim.score -= 1;
+    victim.score -= 1; // Q3: a frag is a point, a suicide costs one
     feed(victim.w.startsWith('S') ? `${victim.name} was shot in the back by their own ${wep} — the universe is round` : `${victim.name} fragged themselves`);
   } else if (attacker) {
-    attacker.score += 3;
+    attacker.score += 1;
     attacker.kills = (attacker.kills || 0) + 1;
     killFeed(`${attacker.name} ▸ ${victim.name}`, attacker, victim, wep);
   }
   announcer.kill(attacker, victim, wep, info);
   send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'the void', wep });
+  match.frag(attacker, victim);
 }
 
 function onHit(victim, msg) {
@@ -144,6 +158,7 @@ function hurt(victim, dmg, attacker, wep, from, info) {
 function onFire(shooter, msg) {
   const wep = Object.hasOwn(ARSENAL, msg.wep) && ARSENAL[msg.wep], W = isWorld(msg.w) && worlds[msg.w];
   if (!wep?.hitscan || !W || msg.w !== shooter.w || shooter.dead || !shooter.m) return;
+  if (!match.live()) return;
   if (!shooter.has[msg.wep] || !(shooter.ammo[msg.wep] >= 1)) { shooter.invDirty = true; return void bad('ammo'); }
   const frames = msg.frames, sc = W.world.scale, maxLen = wep.range * sc;
   if (!Array.isArray(frames) || !frames.length || frames.length > wep.pellets || !frames.every(validM)) return;
@@ -176,12 +191,13 @@ function onFire(shooter, msg) {
   broadcast({ t: 'fire', id: shooter.id, w: msg.w, wep: msg.wep, frames: frames.map(lean), lens: lens.map(r6), hops: hopsOut }, shooter.id);
 
   const hits = Array.isArray(msg.hits) ? msg.hits : [];
-  if (!hits.length) return;
+  if (!hits.length) return void tally(shooter, msg.wep, frames.length, 0);
   if (hits.length > (msg.wep === 'rg' ? 16 : wep.pellets)) return void bad('count');
   let rt = +msg.rt;
   if (!Number.isFinite(rt)) return void bad('rt');
   if (now - rt > MAX_REWIND) return void bad('rewind');
   rt = Math.min(rt, now);
+  const ok0 = netStats.hitsOk;
   const total = new Map(); // victim → summed damage: one 'hurt' and one 'hc' per victim per volley
   const info = new Map();  // victim → {head, far, K, ported, from} for the announcer and the damage arc
   for (const h of hits) {
@@ -205,13 +221,33 @@ function onFire(shooter, msg) {
     // head: the shooter's head-sphere test, trusted; ported: hit beyond a portal ("Around the world!")
     info.set(v, { ...o, far: Math.max(o.far, best.far), head: o.head || h.head === true, ported: o.ported || best.ported });
   }
+  tally(shooter, msg.wep, frames.length, Math.min(frames.length, netStats.hitsOk - ok0));
   for (const [v, dmg] of total) { const i = info.get(v); hurt(v, dmg, shooter, msg.wep, i.from, i); }
 }
 
 // ---------------------------------------------------------------- bots + pickups
 
 const pickups = createPickups(worlds);
-const bots = createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, newId: () => nextId++, colors: COLORS });
+const bots = createBots({
+  worlds, players, broadcast, damage, hurt, feed, pickups, newId: () => nextId++, colors: COLORS,
+  count: (w) => match.botCount(w), live: () => match.live(), kit: () => kitFor(match.settings),
+});
+
+// A client enters the match in world w (frozen until `until`, the countdown's end).
+function spawn(c, w, until = 0) {
+  Object.assign(c, { w, m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, diedAt: 0, hist: [],
+    protUntil: Math.max(until, Date.now()) + SPAWN_PROT, acc: {}, spree: 0, best: 0, guns: {}, rockets: null, ...kitFor(match.settings), invDirty: true, role: 'player' });
+  players.set(c.id, c);
+  send(c.ws, { t: 'spawn', w, settings: match.settings });
+}
+// ...and leaves it (to spectate, back to the lobby, or gone)
+function unspawn(c, quiet) {
+  players.delete(c.id);
+  announcer.leave(c);
+  broadcast({ t: 'leave', id: c.id });
+  if (!quiet) feed(`${c.name} left the match`);
+}
+const match = createMatch({ clients, players, colors: COLORS, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer });
 
 // The inventory goes to its owner only (the snapshot stays lean). Clients
 // predict their own ammo use, so this is sent on pickups, damage to armour,
@@ -221,8 +257,11 @@ const sendInv = (p) => send(p.ws, { t: 'inv', hp: p.hp, armor: p.armor, ammo: p.
 // ---------------------------------------------------------------- loop
 
 function tick(dt) {
+  match.tick();
   bots.tick(dt);
   if (!players.size) return;
+  const only = match.rules().only;
+  if (only) for (const p of players.values()) p.ammo[only] = INF_AMMO;
   pickups.decay(players, dt);
   for (const p of players.values()) if (p.invDirty) { p.invDirty = false; sendInv(p); }
   const ts = Date.now();
@@ -297,14 +336,16 @@ wss.on('connection', (ws) => {
   });
   const handle = (msg) => {
     if (msg.t === 'join' && !me) {
-      const id = nextId++;
-      me = { id, ws, name: String(msg.name || 'anon').slice(0, 16) || 'anon', color: COLORS[id % COLORS.length], w: isWorld(msg.w) ? msg.w : 'E', m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT, ...newKit(), invDirty: true };
-      players.set(id, me);
-      send(ws, { t: 'welcome', id, color: me.color });
-      feed(`${me.name} entered ${WORLDS[me.w].name.toLowerCase()} space`);
+      me = { id: nextId++, ws, name: String(msg.name || 'anon').replace(/\s+/g, ' ').trim().slice(0, 16) || 'anon' };
+      match.join(me);
+      send(ws, { t: 'welcome', id: me.id, color: me.color });
+      feed(`${me.name} joined`);
       return;
     }
     if (!me) return;
+    if (msg.t === 'ping') return void send(ws, { t: 'pong', c: +msg.c || 0, ts: Date.now() });
+    if (!players.has(me.id)) return void match.msg(me, msg);
+    if (!match.live() && (msg.t === 'fire' || msg.t === 'shot' || msg.t === 'hit' || msg.t === 'npc')) return; // frozen
     switch (msg.t) {
       case 's':
         if (msg.w !== undefined && msg.w !== me.w) break; // sent before a portal hop we already know about
@@ -319,9 +360,6 @@ wss.on('connection', (ws) => {
           me.dead = dead;
         }
         break;
-      case 'ping':
-        send(ws, { t: 'pong', c: +msg.c || 0, ts: Date.now() });
-        break;
       case 'fire': onFire(me, msg); break;
       case 'world':
         if (isWorld(msg.w) && msg.w !== me.w) { me.w = msg.w; me.m = null; me.hopAt = Date.now(); }
@@ -330,6 +368,7 @@ wss.on('connection', (ws) => {
         if (msg.wep !== 'rl' || !me.has.rl || !(me.ammo.rl >= 1)) { me.invDirty = true; break; }
         if (isWorld(msg.w) && Array.isArray(msg.frames) && msg.frames.length === 1 && msg.frames.every(validM)) {
           me.ammo.rl--;
+          tally(me, 'rl', 1, 0);
           // remember it: a 'boom' is only accepted for a rocket this player actually fired
           (me.rockets ||= new Map()).set(str(msg.bid, 40), Date.now());
           for (const [k, t] of me.rockets) if (Date.now() - t > 30000) me.rockets.delete(k);
@@ -354,13 +393,12 @@ wss.on('connection', (ws) => {
         if (kind) { send(ws, { t: 'picked', w: me.w, id: +msg.id, kind }); me.invDirty = false; sendInv(me); }
         break;
       }
+      default: match.msg(me, msg);
     }
   };
   ws.on('close', () => {
     if (!me) return;
-    players.delete(me.id);
-    announcer.leave(me);
-    broadcast({ t: 'leave', id: me.id });
+    match.leave(me);
     feed(`${me.name} left`);
   });
 });
