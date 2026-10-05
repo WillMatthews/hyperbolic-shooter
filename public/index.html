@@ -56,6 +56,13 @@
   #scores small { color: var(--dim); }
   #pflash { inset: 0; opacity: 0; }
   #ptitle { left: 0; right: 0; top: 30%; text-align: center; font-size: 30px; letter-spacing: 0.18em; color: var(--gold); opacity: 0; }
+  #announce { left: 0; right: 0; top: 15%; text-align: center; font: 900 46px/1.1 system-ui, sans-serif; letter-spacing: 0.06em; opacity: 0;
+    -webkit-text-stroke: 1.5px #2a0800; text-shadow: 0 0 18px currentColor, 0 3px 6px #000c; animation: ann 2.2s cubic-bezier(.2,.9,.3,1.2) forwards; }
+  #announce.gold { color: #ffd23d; } #announce.spree { color: #ffb020; } #announce.multi { color: #ff4a2a; } #announce.bad { color: #ff7a7a; font-size: 32px; }
+  @keyframes ann { 0% { opacity: 0; transform: scale(2.4); } 12% { opacity: 1; transform: scale(0.94); } 20% { transform: scale(1); } 75% { opacity: 1; transform: scale(1.04); } 100% { opacity: 0; transform: scale(1.1); } }
+  #announce-sub { left: 0; right: 0; top: calc(15% + 62px); text-align: center; font-size: 15px; letter-spacing: 0.08em; }
+  #announce-sub div { animation: fade 3.5s forwards; display: table; margin: 0 auto 3px; padding: 2px 10px; border-radius: 4px; background: rgba(15, 8, 25, 0.6); }
+  @media (max-width: 520px) { #announce { font-size: 30px; } #announce-sub { top: calc(15% + 42px); } }
   .tag { position: fixed; transform: translate(-50%, -100%); font-size: 12px; pointer-events: none; white-space: nowrap; text-shadow: 0 1px 2px #000; }
 
   #menu { position: fixed; inset: 0; display: flex; padding: 16px;
@@ -117,6 +124,8 @@
 <div class="hud" id="flash"></div>
 <div class="hud" id="pflash"></div>
 <div class="hud" id="ptitle"></div>
+<div class="hud" id="announce"></div>
+<div class="hud" id="announce-sub"></div>
 <div id="tags"></div>
 
 <div id="menu">
