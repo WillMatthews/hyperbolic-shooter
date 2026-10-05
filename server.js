@@ -14,7 +14,7 @@ import { WebSocketServer } from 'ws';
 import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
 import { layout, MAX_DMG, PLAYER, ARSENAL } from './public/shared.js';
 import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
-import { setWorldLookup } from './public/portalgeo.js';
+import { setWorldLookup, portalEnd } from './public/portalgeo.js';
 import { createBots } from './bots.js';
 import { createPickups } from './pickups.js';
 import { createAnnouncer } from './announcer.js';
@@ -135,9 +135,12 @@ function hurt(victim, dmg, attacker, wep, from, info) {
   damage(victim, dmg, attacker, wep, info);
 }
 
-// Hitscan from a human: {w, wep, frames, lens, hits:[{id, dmg}], rt}. Each
-// claimed hit is checked against the victim rewound to rt (the shooter's
-// render time, server ms) and must lie within HIT_TOL of one of the rays.
+// Hitscan from a human: {w, wep, frames, lens, hits:[{id, dmg}], rt, hops?}.
+// hops[i] (optional) continues pellet i through portals as [{w, f, len}]: the
+// server re-derives each continued frame itself (the ray must end in an
+// opening) and only trusts the claimed world and length. Each claimed hit is
+// checked against the victim rewound to rt (the shooter's render time, server
+// ms) and must lie within HIT_TOL of one of the ray segments in its world.
 function onFire(shooter, msg) {
   const wep = Object.hasOwn(ARSENAL, msg.wep) && ARSENAL[msg.wep], W = isWorld(msg.w) && worlds[msg.w];
   if (!wep?.hitscan || !W || msg.w !== shooter.w || shooter.dead || !shooter.m) return;
@@ -151,7 +154,24 @@ function onFire(shooter, msg) {
   if (b.tok < 1) { netStats.rateDrop++; return; }
   b.tok -= 1;
   netStats.fires++;
-  broadcast({ t: 'fire', id: shooter.id, w: msg.w, wep: msg.wep, frames: frames.map(lean), lens: lens.map(r6) }, shooter.id);
+  const sp = W.sp, B = frames.map((f) => sp.renorm(Float64Array.from(f)));
+  // per pellet: segments {w, W, B, len, before} (before: curvature units travelled in earlier worlds)
+  const segs = B.map((F, i) => {
+    const out = [{ w: msg.w, W, B: F, len: lens[i], before: 0 }];
+    const hops = Array.isArray(msg.hops?.[i]) ? msg.hops[i].slice(0, 3) : [];
+    let left = wep.range - lens[i] / sc;
+    for (const h of hops) {
+      const g = out.at(-1), next = portalEnd(g.W, g.B, g.len, 0.02 * g.W.world.scale);
+      if (!next || next.v.key !== h?.w || left <= 0) { bad('hop'); break; }
+      const nsc = next.v.world.scale, cap = next.v.world.K > 0 ? 2 * Math.PI - 0.35 * nsc : Infinity;
+      const len = Math.max(0, Math.min(+h.len || 0, left * nsc, cap));
+      out.push({ w: next.v.key, W: next.v, B: next.B, len, before: g.before + g.len });
+      left -= len / nsc;
+    }
+    return out;
+  });
+  const hopsOut = segs.some((s) => s.length > 1) ? segs.map((s) => s.slice(1).map((g) => ({ w: g.w, f: lean(g.B), len: r6(g.len) }))) : undefined;
+  broadcast({ t: 'fire', id: shooter.id, w: msg.w, wep: msg.wep, frames: frames.map(lean), lens: lens.map(r6), hops: hopsOut }, shooter.id);
 
   const hits = Array.isArray(msg.hits) ? msg.hits : [];
   if (!hits.length) return;
@@ -160,25 +180,30 @@ function onFire(shooter, msg) {
   if (!Number.isFinite(rt)) return void bad('rt');
   if (now - rt > MAX_REWIND) return void bad('rewind');
   rt = Math.min(rt, now);
-  const sp = W.sp, B = frames.map((f) => sp.renorm(Float64Array.from(f)));
   const total = new Map(); // victim → summed damage: one 'hurt' and one 'hc' per victim per volley
-  const info = new Map();  // victim → {head, far, K} for the announcer
+  const info = new Map();  // victim → {head, far, K, ported, from} for the announcer and the damage arc
   for (const h of hits) {
     const v = players.get(h?.id), dmg = +h?.dmg;
-    if (!v || v === shooter || v.dead || v.w !== msg.w || (v.protUntil || 0) > now) { bad('victim'); continue; }
+    const mine = segs.flat().filter((g) => g.w === v?.w);
+    if (!v || v === shooter || v.dead || !mine.length || (v.protUntil || 0) > now) { bad('victim'); continue; }
     if (!(dmg > 0) || dmg > wep.dmg + 1e-6) { bad('dmg'); continue; }
     const s = sample(v.hist || [], rt, geo);
-    if (!s?.M || s.dead || s.w !== msg.w) { bad('history'); continue; }
-    const c = sp.lift(pos(s.M), (s.y || 0) + PLAYER.body * sc);
-    const far = Math.max(...B.map((F, i) => rayHit(sp, F, lens[i] + HIT_TOL * sc, c, HIT_TOL * sc)));
-    if (far < 0) { bad('miss'); continue; }
+    if (!s?.M || s.dead || s.w !== v.w) { bad('history'); continue; }
+    const VW = worlds[v.w], vsc = VW.world.scale, c = VW.sp.lift(pos(s.M), (s.y || 0) + PLAYER.body * vsc);
+    let best = null;
+    for (const g of mine) {
+      const along = rayHit(VW.sp, g.B, g.len + HIT_TOL * vsc, c, HIT_TOL * vsc);
+      if (along >= 0 && (!best || g.before + along > best.far)) best = { far: g.before + along, ported: g.w !== msg.w, from: pos(g.B) };
+    }
+    if (!best) { bad('miss'); continue; }
     if (msg.wep === 'rg' && total.has(v)) continue; // the rail pierces: each victim once
     netStats.hitsOk++;
     total.set(v, (total.get(v) || 0) + dmg);
-    const o = info.get(v) || { K: W.world.K, far: 0, head: false };
-    info.set(v, { ...o, far: Math.max(o.far, far), head: o.head || h.head === true }); // head: the shooter's head-sphere test, trusted
+    const o = info.get(v) || { K: VW.world.K, far: 0, head: false, ported: false, from: best.from };
+    // head: the shooter's head-sphere test, trusted; ported: hit beyond a portal ("Around the world!")
+    info.set(v, { ...o, far: Math.max(o.far, best.far), head: o.head || h.head === true, ported: o.ported || best.ported });
   }
-  for (const [v, dmg] of total) hurt(v, dmg, shooter, msg.wep, pos(B[0]), info.get(v));
+  for (const [v, dmg] of total) { const i = info.get(v); hurt(v, dmg, shooter, msg.wep, i.from, i); }
 }
 
 // ---------------------------------------------------------------- bots + pickups

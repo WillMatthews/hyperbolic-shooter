@@ -162,6 +162,35 @@ export function puff(w, p, r, col = [0.62, 0.6, 0.58], life = 0.7, al = 0.45) {
   add(w, life, (e, f) => blob(e.smoke, sp, sp.apply(mul(F, sp.trans(1, rise * f)), [0, 0, 0, 1]), r * sc * (0.5 + 1.2 * Math.sqrt(f)), col, al * (1 - f) * Math.min(1, f * 12), spin));
 }
 
+// Death: a flash and a puff of the player's colour, white-hot sparks, and a
+// few small glowing gibs that arc under gravity (in the floor frame M, so
+// "up" is the floor normal), skid to a stop and fade.
+export function gibs(w, M, rgb, body, n = 7) {
+  const v = getWorld(w), sp = v.sp, sc = v.W.scale, c = sp.apply(M, sp.fermi(0, body, 0));
+  const hot = rgb.map((x) => 0.5 + 0.5 * x), dark = rgb.map((x) => x * 0.55);
+  flash(w, c, 0.35, rgb, 0.3);
+  flash(w, c, 0.16, [1, 1, 1], 0.12);
+  sparks(w, c, 16, hot, 2.6, 0.4);
+  for (let i = 0; i < 4; i++) puff(w, sp.apply(M, sp.fermi((Math.random() - 0.5) * 0.12 * sc, body + (Math.random() - 0.5) * 0.1 * sc, (Math.random() - 0.5) * 0.12 * sc)), 0.07, dark, 0.9, 0.5);
+  const g = 4.85 * sc; // 800 qu/s²
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, h = (0.5 + Math.random()) * sc, vx = h * Math.cos(a), vz = h * Math.sin(a), vy = (1 + Math.random() * 1.2) * sc;
+    const life = 0.9 + Math.random() * 0.5, r = (0.012 + Math.random() * 0.012) * sc, col = Math.random() < 0.5 ? rgb : dark;
+    const at = (t) => {
+      const land = (2 * vy) / g, tt = Math.min(t, land), slide = Math.max(0, t - land); // after landing it skids a little
+      const k = tt + 0.25 * slide * (1 - Math.min(1, slide * 2));
+      return sp.apply(M, sp.fermi(vx * k, Math.max(0.01 * sc, body * (1 - tt / land) + vy * tt - (g * tt * tt) / 2), vz * k));
+    };
+    add(w, life, (e, f) => {
+      const t = f * life, al = f < 0.6 ? 1 : (1 - f) / 0.4;
+      const p = at(t);
+      ribbon(e.glow, sp, [at(Math.max(0, t - 0.05)), p], r * 0.6, rgb, 0.5 * al);
+      blob(e.smoke, sp, p, r, col, 0.9 * al);
+      blob(e.glow, sp, p, r * 0.7, hot, 0.6 * al);
+    });
+  }
+}
+
 // MG tracer: a bright streak racing down the ray. Seen from the gun it is
 // nearly end-on, so it is long and only its tail near the muzzle reads on screen.
 export function tracer(w, B, len, col) {

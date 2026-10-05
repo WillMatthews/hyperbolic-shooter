@@ -113,10 +113,22 @@ export function raySegments(v, B, range, stop, cap = () => Infinity) {
     segs.push({ w: v.key, v, B, len: cross ? cross.t : len });
     if (!cross) break;
     left -= cross.t / sc;
-    const h = carry(v, cross.p, v.sp.renorm(mul(B, v.sp.trans(2, -cross.t))));
-    v = worldOf(h.dest);
-    B = v.sp.renorm(h.M);
+    ({ v, B } = through(v, cross.p, B, cross.t));
   }
   return segs;
+}
+
+// The ray from B carried through portal p at distance t: {v, B} in the destination.
+function through(v, p, B, t) {
+  const h = carry(v, p, v.sp.renorm(mul(B, v.sp.trans(2, -t))));
+  const dv = worldOf(h.dest);
+  return { v: dv, B: dv.sp.renorm(h.M) };
+}
+
+// Server check of a claimed continuation: does the ray from B end (at len,
+// within tol) in a portal opening? Then {v, B} where it carries on, else null.
+export function portalEnd(v, B, len, tol) {
+  const c = rayPortal(v, B, len + tol);
+  return c && Math.abs(c.t - len) <= tol ? through(v, c.p, B, c.t) : null;
 }
 

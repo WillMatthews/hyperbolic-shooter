@@ -37,23 +37,25 @@ const angle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 // Difficulty table, index = skill − 1.
 const LEVELS = {
-  react:    [0.95, 0.65, 0.48, 0.36, 0.24],   // s before the first shot at a new target
-  turn:     [2.4, 3.4, 4.6, 6.2, 9],          // max view turn rate, rad/s
-  posLag:   [0.22, 0.15, 0.11, 0.08, 0.05],   // s: position estimate's time constant
-  velLag:   [0.6, 0.42, 0.3, 0.2, 0.12],      // s: velocity estimate's (strafe reversals)
-  noise:    [0.05, 0.036, 0.026, 0.018, 0.011], // rad of base aim noise
-  angNoise: [0.11, 0.08, 0.06, 0.045, 0.03],  // rad per rad/s of the target's angular speed
-  lgWob:    [0.1, 0.075, 0.055, 0.04, 0.025], // rad: lightning gun tracking wander
-  holdTurn: [1.3, 1.7, 2.3, 3, 4.2],          // rad/s: no shooting while the view turns faster
-  settle:   [0.5, 0.38, 0.28, 0.2, 0.12],     // s on target, nearly still, before a rail shot
-  burst:    [[0.3, 0.6], [0.45, 0.9], [0.6, 1.2], [0.8, 1.5], [1.1, 1.9]], // mg/lg trigger held, s
-  pause:    [[0.6, 1.1], [0.45, 0.8], [0.3, 0.6], [0.22, 0.45], [0.12, 0.3]], // between bursts
-  hesitate: [[0.25, 0.7], [0.15, 0.5], [0.1, 0.35], [0.05, 0.25], [0, 0.12]], // extra wait after rg/rl/sg
-  lead:     [0.6, 0.75, 0.85, 0.92, 1],       // fraction of a rocket's lead used
-  dodge:    [0.6, 1.2, 2, 3, 4.5],            // per s: chance to side-step when aimed at
-  jump:     [0.12, 0.2, 0.3, 0.4, 0.55],      // per s: combat hops
+  react:    [0.95, 0.65, 0.48, 0.36, 0.24], // s before the first shot at a new target
+  turn:     [2.4, 3.4, 4.6, 6.2, 9], // max view turn rate, rad/s
+  posLag:   [0.3, 0.2, 0.14, 0.09, 0.05], // s: position estimate's time constant
+  velLag:   [0.7, 0.5, 0.35, 0.22, 0.12], // s: velocity estimate's (strafe reversals)
+  noise:    [0.13, 0.09, 0.065, 0.045, 0.025], // rad of base aim noise
+  angNoise: [0.25, 0.18, 0.12, 0.08, 0.05], // rad per rad/s of the target's angular speed
+  lgWob:    [0.16, 0.12, 0.09, 0.06, 0.035], // rad: lightning gun tracking wander
+  holdTurn: [1.3, 1.7, 2.3, 3, 4.2], // rad/s: no shooting while the view turns faster
+  settle:   [0.6, 0.45, 0.32, 0.22, 0.12], // s on target, nearly still, before a rail shot
+  burst:    [[0.25, 0.5], [0.35, 0.7], [0.5, 1], [0.7, 1.3], [1, 1.8]], // mg/lg trigger held, s
+  pause:    [[0.8, 1.4], [0.6, 1.1], [0.45, 0.8], [0.3, 0.6], [0.15, 0.35]], // between bursts
+  hesitate: [[0.5, 1.2], [0.35, 0.9], [0.2, 0.6], [0.1, 0.4], [0, 0.2]], // extra wait after rg/rl/sg
+  rocket:   [0.1, 0.15, 0.2, 0.25, 0.3],      // chance of a rocket at mid range per weapon choice
+  feet:     [0.15, 0.35, 0.6, 0.8, 0.95],    // chance a rocket goes for the feet (splash) rather than the body
+  lead:     [0.6, 0.75, 0.85, 0.92, 1], // fraction of a rocket's lead used
+  dodge:    [0.6, 1.2, 2, 3, 4.5], // per s: chance to side-step when aimed at
+  jump:     [0.12, 0.2, 0.3, 0.4, 0.55], // per s: combat hops
   strafe:   [[0.9, 1.8], [0.7, 1.5], [0.5, 1.2], [0.4, 1], [0.3, 0.8]], // s between strafe flips
-  bhop:     [0, 1, 1, 1, 1],                  // bunny-hop when travelling
+  bhop:     [0, 1, 1, 1, 1], // bunny-hop when travelling
 };
 export const BOT_SKILL = Math.max(1, Math.min(5, Math.round(+process.env.HYPO_BOT_SKILL || 2)));
 
@@ -76,7 +78,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       react: L.react[i] * j(), turn: L.turn[i] * j(), posLag: L.posLag[i] * j(), velLag: L.velLag[i] * j(),
       noise: L.noise[i] * j(), angNoise: L.angNoise[i] * j(), lgWob: L.lgWob[i] * j(), holdTurn: L.holdTurn[i] * j(),
       settle: L.settle[i] * j(), burst: pair(L.burst), pause: pair(L.pause), hesitate: pair(L.hesitate),
-      lead: Math.min(1, L.lead[i] * j()), dodge: L.dodge[i] * j(), jump: L.jump[i] * j(), strafe: pair(L.strafe), bhop: L.bhop[i],
+      lead: Math.min(1, L.lead[i] * j()), feet: L.feet[i], rocket: L.rocket[i], dodge: L.dodge[i] * j(), jump: L.jump[i] * j(), strafe: pair(L.strafe), bhop: L.bhop[i],
     };
   }
 
@@ -115,9 +117,9 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   const alive = (v, w) => !v.dead && v.m && v.w === w && !((v.protUntil || 0) > Date.now());
 
   // Weapon for a range (player units): rail far, lightning close, machinegun
-  // between, and now and then a rocket.
-  function chooseWeapon(d) {
-    if (d > 0.8 && d < 3 && Math.random() < 0.25) return 'rl';
+  // between, and now and then (more often for better bots) a rocket.
+  function chooseWeapon(d, sk) {
+    if (d > 0.8 && d < 3 && Math.random() < sk.rocket) return 'rl';
     return d > 2.6 ? 'rg' : d < 1.3 ? 'lg' : 'mg';
   }
 
@@ -159,22 +161,24 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     // stop at the first body, rg pierces
     const segs = raySegments(W, B, wep.range, (v, F, max) => traceLen(v, F, Math.min(max, TRACE_MAX * v.W.scale)), lapCap);
     const hit = [];
+    let before = 0; // curvature units travelled in earlier worlds, for the announcer
     for (let i = 0; i < segs.length; i++) {
       const g = segs[i], gsc = g.v.W.scale, found = [];
       for (const v of players.values()) {
         if (v === b || !alive(v, g.w)) continue;
         const along = rayHit(g.v.sp, g.B, g.len, centre(g.v, v), PLAYER.hitR * gsc);
-        if (along >= 0) found.push({ v, along, from: pos(g.B) });
+        if (along >= 0) found.push({ v, along, from: pos(g.B), info: { K: g.v.W.K, far: before + along, ported: i > 0 } });
       }
+      before += g.len;
       found.sort((x, y) => x.along - y.along);
       if (!wep.pierce && found.length) { hit.push(found[0]); g.len = found[0].along; segs.length = i + 1; break; }
       hit.push(...found);
     }
     const hops = segs.length > 1 ? [segs.slice(1).map((g) => ({ w: g.w, f: lean(g.B), len: r6(g.len) }))] : undefined;
     broadcast({ t: 'fire', id: b.id, w: b.w, wep: key, frames: [lean(B)], lens: [r6(segs[0].len)], hops });
-    for (const { v, from } of hit) {
+    for (const { v, from, info } of hit) {
       stats.hits[key] += n;
-      hurt(v, wep.dmg * n, b, key, from);
+      hurt(v, wep.dmg * n, b, key, from, info);
     }
   }
 
@@ -260,10 +264,11 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const E0 = mul(b.M, sp.trans(1, PLAYER.eye * sc + b.y)), Ei = sp.inv(E0);
     const tr = observe(b, tgt, dt, sp, sc);
     const { e, v, o } = estimate(b, tgt, tr, E0, Ei, dt, sp);
-    // rockets: at the feet, led by the flight time (iterated twice)
+    // rockets: led by the flight time (iterated twice); better bots go for the feet
     let L = e;
     if (!wep.hitscan) {
-      const feet = sp.log(sp.apply(Ei, sp.lift(pos(tgt.p.m), (tgt.p.y || 0) + 0.02 * sc)));
+      if (b.fireT > 0.3 || b.aimFeet === undefined) b.aimFeet = Math.random() < sk.feet;
+      const feet = b.aimFeet ? sp.log(sp.apply(Ei, sp.lift(pos(tgt.p.m), (tgt.p.y || 0) + 0.02 * sc))) : o;
       const base = e.map((x, i) => x + feet[i] - o[i]);
       let tf = 0;
       for (let k = 0; k < 2; k++) {
@@ -392,7 +397,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     b.seen += dt;
     b.wob += dt * rand(1.6, 3);
     if (tgt && ((b.wepT -= dt) <= 0 || b.seen === dt)) {
-      const w = chooseWeapon(tgt.d / sc);
+      const w = chooseWeapon(tgt.d / sc, b.skill);
       if (w !== b.wep) { b.wep = w; b.fireT = Math.max(b.fireT, 0.25); b.onT = 0; }
       b.wepT = rand(1.2, 2.5);
     }
