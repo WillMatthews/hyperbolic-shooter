@@ -21,6 +21,7 @@ import { lean, r6, rayHit } from './public/netcode.js';
 import { pmove } from './public/movement.js';
 import { raySegments, blocked } from './public/portalgeo.js';
 import { tally } from './match.js';
+import { pickSpawn } from './spawns.js';
 
 const RL = ARSENAL.rl;
 const SELF_SPLASH = 0.5;   // own rockets hurt half (as for humans)
@@ -69,10 +70,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   let seq = 0, level = BOT_SKILL;
   const stats = { fired: { mg: 0, lg: 0, rg: 0, rl: 0 }, hits: { mg: 0, lg: 0, rg: 0, rl: 0 }, losBlocked: 0 };
 
-  const spawnFrame = (W) => {
-    const s = W.layout.spawns, t = s[Math.floor(Math.random() * s.length)];
-    return W.sp.planeFix(mul(t.M, W.sp.rot(0, 2, rand(0, 2 * Math.PI))));
-  };
+  const spawnFrame = (W, self = null) => pickSpawn(W, players, self);
   const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + PLAYER.body * W.W.scale);
 
   // The level's numbers with ±12 % per-bot jitter, so a lobby isn't uniform.
@@ -100,7 +98,6 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       skill: skillOf(), tgt: null, seen: 0, track: null, est: null, losT: 0, los: true, turnW: 0, onT: 0, stuckT: 0, hopSide: 1, dodgeT: 0,
       goal: null, goalT: rand(0.5, 2), ...kit(),
     });
-    feed(`${name} (bot) entered ${W.world.name.toLowerCase()} space`);
   }
 
   function remove(b) {
@@ -467,7 +464,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const { sp } = W, sc = W.W.scale;
     if (b.dead) {
       if ((b.respawnT -= dt) > 0) return;
-      b.M = spawnFrame(W);
+      b.M = spawnFrame(W, b);
       b.m = Array.from(b.M);
       b.dead = false;
       b.hp = PLAYER.maxHp;

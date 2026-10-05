@@ -1,5 +1,7 @@
 // Menu: world cards with a live "who is here" line, and the settings panel
-// (mouse sensitivity, field of view, master volume, damage numbers, announcer) saved to localStorage.
+// (mouse sensitivity, field of view, master volume, damage numbers, announcer,
+// kill feed, FPS/net readout) saved to localStorage. The crosshair has its own
+// section (crosshair.js).
 
 import { WORLDS, fmtK } from './geom.js';
 
@@ -13,7 +15,11 @@ const SLIDERS = [
   { k: 'vol', label: 'master volume', min: 0, max: 1, step: 0.05, fmt: (v) => `${Math.round(v * 100)}%` },
   { k: 'dmgnums', label: 'damage numbers', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
   { k: 'announcer', label: 'announcer', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
+  { k: 'feed', label: 'kill feed', min: 0, max: 2, step: 1, fmt: (v) => ['full', 'frags only', 'off'][v] },
+  { k: 'netgraph', label: 'FPS / net readout (N)', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
 ];
+let S = null, changed = () => {};
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { /* storage blocked */ } };
 
 // Load saved settings into `settings`, build the panel, call onChange after every edit.
 export function initSettings(settings, onChange) {
@@ -30,11 +36,23 @@ export function initSettings(settings, onChange) {
     input.oninput = () => {
       settings[s.k] = +input.value;
       out.textContent = s.fmt(settings[s.k]);
-      try { localStorage.setItem(KEY, JSON.stringify(settings)); } catch { /* storage blocked */ }
+      save();
       onChange(settings);
     };
   }
+  S = settings; changed = onChange;
   onChange(settings);
+}
+
+// Change one setting from outside the panel (a hotkey), keeping the panel in step.
+export function setSetting(k, v) {
+  const s = SLIDERS.find((x) => x.k === k);
+  if (!S || !s) return;
+  S[k] = v;
+  $(`s-${k}`).value = v;
+  $(`o-${k}`).textContent = s.fmt(v);
+  save();
+  changed(S);
 }
 
 const who = (list) => {

@@ -87,8 +87,8 @@ export const refresh = () => render();
 
 export function onChat(msg) {
   const box = $('lb-chat'), d = document.createElement('div');
-  d.innerHTML = `${name(msg)} <span></span>`;
-  d.lastChild.textContent = msg.text;
+  if (msg.sys) { d.className = 'sys'; d.textContent = msg.text; } // joins and leaves
+  else { d.innerHTML = `${name(msg)} <span></span>`; d.lastChild.textContent = msg.text; }
   box.append(d);
   while (box.children.length > 60) box.firstChild.remove();
   box.scrollTop = box.scrollHeight;

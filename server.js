@@ -21,6 +21,7 @@ import { createPickups, absorb } from './pickups.js';
 import { createAnnouncer } from './announcer.js';
 import { createBarrels } from './barrels.js';
 import { createMatch, tally } from './match.js';
+import { pickSpawn } from './spawns.js';
 import { kitFor, INF_AMMO } from './public/modes.js';
 
 const PORT = +process.env.PORT || 8080;
@@ -77,8 +78,11 @@ const toAll = (msg) => {
   const s = JSON.stringify(msg);
   for (const c of clients.values()) if (c.ws?.readyState === 1) c.ws.send(s);
 };
-const feed = (text) => broadcast({ t: 'feed', text });
-const announcer = createAnnouncer({ players, send, broadcast, feed });
+// kill-feed lines carry a kind the client filters on: frag, suicide, spree, note
+const feed = (text, kind = 'note') => broadcast({ t: 'feed', text, kind });
+// human arrivals and departures go to the lobby chat, not the kill feed
+const sysChat = (text) => toAll({ t: 'chat', sys: true, text });
+const announcer = createAnnouncer({ players, send, broadcast, feed: (text) => feed(text, 'spree') });
 const validM = (m) => Array.isArray(m) && m.length === 16 && m.every(Number.isFinite);
 const clampDmg = (wep, dmg) => Math.max(0, Math.min(Object.hasOwn(MAX_DMG, wep) ? MAX_DMG[wep] : 0, +dmg || 0));
 const str = (x, n) => (typeof x === 'string' || typeof x === 'number' ? String(x).slice(0, n) : '');
@@ -98,7 +102,7 @@ function claimBullet(bid) {
 // ---------------------------------------------------------------- combat
 
 // a kill-feed line with both names in their colours
-const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kill: { a: a && { name: a.name, color: a.color }, v: { name: v.name, color: v.color }, wep } });
+const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kind: a ? 'frag' : 'suicide', kill: { a: a && { name: a.name, color: a.color }, v: { name: v.name, color: v.color }, wep } });
 
 // info: what the shot knew, for the announcer (head, far, K, ported)
 function damage(victim, dmg, attacker, wep, info) {
@@ -117,7 +121,7 @@ function damage(victim, dmg, attacker, wep, info) {
   if (victim.bot) bots.died(victim);
   if (attacker === victim) {
     victim.score -= 1; // Q3: a frag is a point, a suicide costs one
-    feed(victim.w.startsWith('S') ? `${victim.name} was shot in the back by their own ${wep} — the universe is round` : `${victim.name} fragged themselves`);
+    killFeed(victim.w.startsWith('S') ? `${victim.name} was shot in the back by their own ${wep} — the universe is round` : `${victim.name} fragged themselves`, null, victim, wep);
   } else if (attacker) {
     attacker.score += 1;
     attacker.kills = (attacker.kills || 0) + 1;
@@ -260,12 +264,14 @@ const bots = createBots({
   count: (w) => match.botCount(w), live: () => match.live(), kit: () => kitFor(match.settings),
 });
 
-// A client enters the match in world w (frozen until `until`, the countdown's end).
+// A client enters the match in world w (frozen until `until`, the countdown's end),
+// at a spawn point picked here (spawns.js) so the next spawn already avoids it.
 function spawn(c, w, until = 0) {
-  Object.assign(c, { w, m: null, pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, diedAt: 0, hist: [],
+  const M = pickSpawn(worlds[w], players, c);
+  Object.assign(c, { w, m: Array.from(M), pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, kills: 0, deaths: 0, wep: 'mg', dead: false, diedAt: 0, hist: [],
     protUntil: Math.max(until, Date.now()) + SPAWN_PROT, acc: {}, spree: 0, best: 0, guns: {}, rockets: null, ...kitFor(match.settings), invDirty: true, role: 'player' });
   players.set(c.id, c);
-  send(c.ws, { t: 'spawn', w, settings: match.settings });
+  send(c.ws, { t: 'spawn', w, m: lean(M), settings: match.settings });
 }
 // ...and leaves it (to spectate, back to the lobby, or gone)
 function unspawn(c, quiet) {
@@ -368,7 +374,7 @@ wss.on('connection', (ws) => {
       me = { id: nextId++, ws, name: String(msg.name || 'anon').replace(/\s+/g, ' ').trim().slice(0, 16) || 'anon' };
       match.join(me);
       send(ws, { t: 'welcome', id: me.id, color: me.color, props: Object.fromEntries(Object.values(worlds).map((W) => [W.key, propSig(W.layout.props)])) });
-      feed(`${me.name} joined`);
+      sysChat(`${me.name} joined`);
       return;
     }
     if (!me) return;
@@ -390,6 +396,14 @@ wss.on('connection', (ws) => {
         }
         break;
       case 'fire': onFire(me, msg); break;
+      case 'respawn': {
+        // the dead client asks where to come back; it stays dead until it reports alive
+        if (!me.dead || Date.now() - (me.diedAt || 0) < 300) break;
+        const M = pickSpawn(worlds[me.w], players, me);
+        me.m = Array.from(M); me.y = 0;
+        send(ws, { t: 'spawn', w: me.w, m: lean(M), re: true });
+        break;
+      }
       case 'world':
         if (isWorld(msg.w) && msg.w !== me.w) { me.w = msg.w; me.m = null; me.hopAt = Date.now(); }
         break;
@@ -430,7 +444,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     if (!me) return;
     match.leave(me);
-    feed(`${me.name} left`);
+    sysChat(`${me.name} left`);
   });
 });
 

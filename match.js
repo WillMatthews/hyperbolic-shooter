@@ -223,7 +223,6 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
           const b = players.get(+m.id);
           if (!isHost || !b?.bot) return;
           cut[b.w] = (cut[b.w] || 0) + 1;
-          feed(`${b.name} (bot) was kicked`);
           bots.kick(b.id);
           sync();
           return;

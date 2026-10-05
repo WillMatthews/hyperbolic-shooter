@@ -4,6 +4,7 @@
 
 import { WORLDS, solidAt, pos, fmtK } from './geom.js';
 import { ARSENAL, ITEMS } from './shared.js';
+import { drawCrosshair, drawHitMarker } from './crosshair.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -53,37 +54,12 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
   }
   if (hide) return;
 
-  // crosshair, blooming open after a shot
-  const gap = 4 + 9 * recoil, len = 6;
-  ctx.lineCap = 'butt';
-  for (const [w, col] of [[4, 'rgba(0,0,0,0.45)'], [2, 'rgba(255,244,220,0.92)']]) {
-    ctx.strokeStyle = col;
-    ctx.lineWidth = w;
-    ctx.beginPath();
-    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      ctx.moveTo(cx + dx * gap, cy + dy * gap);
-      ctx.lineTo(cx + dx * (gap + len), cy + dy * (gap + len));
-    }
-    ctx.stroke();
-  }
-  ctx.fillStyle = 'rgba(255,244,220,0.9)';
-  ctx.fillRect(cx - 1, cy - 1, 2, 2);
+  // crosshair (crosshair.js), blooming open after a shot
+  drawCrosshair(ctx, cx, cy, recoil);
 
-  // hit marker: an X, red and bigger on a kill
+  // hit marker: an X in a colour that contrasts with the crosshair, bigger on a kill
   const life = hitKill ? 0.5 : 0.25;
-  if (hitT < life) {
-    const al = 1 - hitT / life, s0 = hitKill ? 9 : 6, s1 = s0 + (hitKill ? 9 : 5) + 4 * (hitT / life);
-    for (const [w, col] of [[hitKill ? 6 : 4, `rgba(0,0,0,${0.4 * al})`], [hitKill ? 3.5 : 2, hitKill ? `rgba(255,50,50,${al})` : `rgba(255,255,255,${al})`]]) {
-      ctx.strokeStyle = col;
-      ctx.lineWidth = w;
-      ctx.beginPath();
-      for (const [dx, dy] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
-        ctx.moveTo(cx + dx * s0 * 0.707, cy + dy * s0 * 0.707);
-        ctx.lineTo(cx + dx * s1 * 0.707, cy + dy * s1 * 0.707);
-      }
-      ctx.stroke();
-    }
-  }
+  if (hitT < life) drawHitMarker(ctx, cx, cy, hitKill, hitT / life);
 }
 
 // ---------------------------------------------------------------- damage numbers
@@ -164,22 +140,42 @@ export function itemIcon(c, [x, y], kind) {
   if (it?.type !== 'health') c.stroke();
 }
 
+// ---------------------------------------------------------------- kill feed
+
+// Small weapon silhouettes (28×12), filled with the weapon's colour.
+const WEP_ICON = {
+  mg: 'M2 4h16v4H2zM18 5h8v2h-8zM6 8h3v3H6z',
+  sg: 'M2 4h12v4H2zM14 3.5h12v2H14zM14 6.5h12v2H14zM4 8h3v3H4z',
+  rl: 'M3 3h20v6H3zM23 4h3v4h-3zM0 4h3v4H0zM8 9h3v2H8z',
+  lg: 'M2 4h12v4H2zM14 5h4v2h-4zM20 1l-2 5h3l-2 5 5-6h-3l2-4zM5 8h3v3H5z',
+  rg: 'M2 4h22v3H2zM4 7h18v1.5H4zM24 4.5h3v2h-3zM6 8.5h3v2.5H6z',
+};
+const wepIcon = (k) => `<svg class="wi" viewBox="0 0 28 12" role="img" aria-label="${esc(wepName(k))}"><title>${esc(wepName(k))}</title><path fill="${ICON[k] || '#fff'}" d="${WEP_ICON[k] || 'M2 4h24v4H2z'}"/></svg>`;
+
+// Kill feed, newest on top, FEED_MAX lines that fade out over ~5 s (CSS).
+// mode 0 full (frags, suicides, sprees, match notes, chat), 1 frags only
+// (frags, suicides, sprees), 2 off.
+const FEED_MAX = 5, FRAGS = new Set(['frag', 'suicide', 'spree']);
+let feedMode = 0;
+export function setFeedMode(m) {
+  feedMode = m | 0;
+  if (feedMode === 2) $('feed').replaceChildren();
+  else if (feedMode === 1) for (const d of [...$('feed').children]) if (!FRAGS.has(d.dataset.kind)) d.remove();
+}
 export function addFeed(msg) {
+  const kind = msg.kind || (msg.kill ? 'frag' : 'note');
+  if (feedMode === 2 || (feedMode === 1 && !FRAGS.has(kind))) return;
   const d = document.createElement('div'), k = msg.kill;
-  if (k) {
-    const who = (p) => `<b style="color:${esc(p.color)}">${esc(p.name)}</b>`;
-    d.innerHTML = k.a && k.wep === 'barrel'
-      ? `${who(k.a)} ▸ ${who(k.v)} <span class="wep">(barrel)</span>`
-      : k.a
-      ? `${who(k.a)} <span class="wep">${esc(wepName(k.wep))}</span> ${who(k.v)}`
-      : `<span class="wep">${esc(wepName(k.wep))}</span> ${who(k.v)}`;
-  } else {
-    d.className = 'note';
-    d.textContent = msg.text;
-  }
+  d.dataset.kind = kind;
+  const who = (p) => `<b style="color:${esc(p.color)}">${esc(p.name)}</b>`;
+  if (k?.a && k.wep === 'barrel') d.innerHTML = `${who(k.a)} ▸ ${who(k.v)} <span class="wep">(barrel)</span>`;
+  else if (k?.a) d.innerHTML = `${who(k.a)} ${wepIcon(k.wep)} ${who(k.v)}`;
+  else if (k) { d.className = 'self'; d.innerHTML = `${wepIcon(k.wep)} ${who(k.v)} <small>${/universe/.test(msg.text || '') ? 'shot in the back — the universe is round' : 'suicide'}</small>`; }
+  else { d.className = kind === 'spree' ? 'spree' : 'note'; d.textContent = msg.text; }
+  d.addEventListener('animationend', () => d.remove());
   const feed = $('feed');
   feed.prepend(d);
-  while (feed.children.length > 6) feed.lastChild.remove();
+  while (feed.children.length > FEED_MAX) feed.lastChild.remove();
 }
 
 // rows: {name, color, score, kills, deaths, w, bot, me}
