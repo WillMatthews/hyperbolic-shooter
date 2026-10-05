@@ -357,15 +357,16 @@ function update(dt) {
   }
   bullets = bullets.filter((b) => !b.dead && b.age < ARSENAL.rl.life);
 
-  pickT -= dt;
-  const pk = pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M, (kind) => useful(me, kind)) : -1;
-  if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.4; }
-
   for (const s of sparks) { s.B = mul(s.B, getWorld(s.w).sp.trans(2, -s.v * dt)); s.age += dt; }
   sparks = sparks.filter((s) => s.age < s.life);
 
   hudDt += dt;
   sendState(dt);
+
+  // after the state, so the server judges the pickup from where we are now
+  pickT -= dt;
+  const pk = pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M, (kind) => useful(me, kind)) : -1;
+  if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.25; }
 }
 
 // State goes out every frame up to 60 Hz when it changed, and at 10 Hz regardless.

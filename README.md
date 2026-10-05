@@ -33,6 +33,25 @@ Hitscan rays stop at the floor (K ≤ 0), walls, towers and pillars (sampled wit
 
 **Feedback**: a hit beep whose pitch rises with damage (played at once for your own hitscan, the server's `hc` is then skipped), a distinct kill sound, floating damage numbers that merge for rapid hits (toggle in settings), muzzle flashes, a view kick per weapon (the crosshair never moves), and the effects in `public/fx.js`: camera-facing soft ribbons and billboards built in camera space each pass, with additive glow plus a translucent copy so they read against bright scenery.
 
+## Items and loadout
+
+You spawn Quake 3 style with the **machinegun and 100 bullets**, nothing else; everything else is on the map. Walk over an item to take it — only if it does you any good (no health at full health, no armour at 200, no ammo at 200). Numbers in `ITEMS` (`public/shared.js`).
+
+| Item | Gives | Cap | Respawn |
+|---|---|---|---|
+| Health (green orb) | +25 hp | 100 | 35 s |
+| Mega Health (big blue orb) | +100 hp | 200, decays 1/s back to 100 | 35 s |
+| Yellow Armour | +50 armour | 200 | 25 s |
+| Red Armour | +100 armour | 200, decays 1/s back to 100 | 25 s |
+| Shotgun / Rocket Launcher / Lightning Gun / Railgun | the weapon + 10 shells / 10 rockets / 100 cells / 10 slugs (tops up to that, or +1 if you already have more) | ammo 200 | 5 s |
+| Ammo box | bullets 50 · shells 10 · rockets 5 · cells 60 · slugs 10 | 200 | 30 s |
+
+- **Armour** soaks ⌈⅔⌉ of every hit while it lasts (100 armour, take 60 → −20 hp, −40 armour).
+- **Ammo**: one per shot — a whole shotgun volley, one 50 ms lightning tick, one rocket. Weapons you don't own are greyed on the bar and can't be selected; each owned slot shows its ammo. Picking up a better weapon (mg < sg < lg < rl < rg) switches to it; running dry clicks and switches to the best gun with ammo.
+- **Placement** (`layout()`, shared by server and client): the four health orbs as before, a red armour or mega health (alternating round the portal ring) at the arena centre, then railgun, rocket launcher, shotgun, lightning gun, yellow armour, ammo and an extra health over the free tiles. The spherical worlds have fewer items, sharing tiles at offsets. Spawns avoid item tiles where the world is big enough.
+- **Authority**: the server owns `hp`, `armor`, `ammo` and `has`; `onFire` and rocket `shot`s are rejected without the weapon or ammo. The inventory goes only to its owner as `{t:'inv', hp, armor, ammo, has}` (on pickups, armour damage, decay, respawn and rejected shots — clients predict their own ammo use in between), so the snapshot stays lean. Pickups: `{t:'pickup', w, id}` → the server checks distance, availability and usefulness and replies `{t:'picked', w, id, kind}` plus an `inv`.
+- **Look and sound**: weapon items are the view models, bigger, spinning; armour a jacket tinted yellow/red; ammo a crate banded in the weapon's colour; each sits over a glowing ring and bobs. Minimap icons per type. Pickup sounds: health chime, mega deep chime, armour clank, weapon cha-chunk, ammo click-clack.
+
 ## Controls
 
 `WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`5` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
@@ -88,7 +107,7 @@ The client (`public/announcer.js`) plays one clip at a time through the master v
 - `public/weapons.js` — the arsenal: switching, hitscan tracing, rockets/splash, the first-person view models (walk bob, mouse sway) and the weapon bar. `public/fx.js` — transient weapon effects (tracers, rails, lightning, sparks, smoke, flashes).
 - `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings.
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
-- `bots.js` — server-side bots (see below). `pickups.js` — health-pickup availability. `announcer.js` — kill streaks and announcer events.
+- `bots.js` — server-side bots (see below). `pickups.js` — item availability, what an item gives, armour absorption, decay. `announcer.js` — kill streaks and announcer events.
 - `server.js` — static files + WebSocket rooms. Clients own their movement, victims report projectile hits (first report per bullet wins), hitscan hits are claimed by the shooter and checked with lag compensation; the server runs bots and score at 30 Hz.
 - `public/netcode.js` — shared by client and server: message rounding, geodesic interpolation, timeline sampling, the hitscan ray test and the client clock.
 
@@ -106,13 +125,14 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 
 - **Bots** fill any world that has a human up to three combatants (one human → two bots) and leave when the humans do. They live in the player list (`bot: true`, no socket), so they show up in snapshots, the scoreboard and the kill feed like anyone else.
 - Each 20 Hz tick a bot targets the nearest threat in its world: players or other bots (the current target counts 0.75× nearer so bots don't flicker between targets). It turns toward it, strafes (switching when `walkable` blocks it) and holds 1–1.6 units of range; with nobody in range it wanders.
-- **Weapons**: bots use the arsenal by range: railgun far (> 2.6 units), lightning close (< 1.3), machinegun between, and a rocket a quarter of the time at mid range. Machinegun and lightning fire in bursts.
+- **Weapons**: bots play by the same item rules (machinegun at spawn, ammo per shot). They pick by range — railgun far (> 2.6 units), lightning close (< 1.3), machinegun between, a rocket a quarter of the time at mid range — among the weapons they have ammo for, falling back to the next best. Machinegun and lightning fire in bursts.
+- **Items**: bots take whatever they walk over and can use, and every few seconds may head for something they want (a weapon they lack, armour, health when hurt — the mega above all — ammo when low), strafing towards it while still shooting; they give up on an item after 8 s.
 - **Aim**: along the true geodesic, leading moving targets. The target's last two positions are taken into the bot's current eye frame with `log`; geodesics from the eye are straight lines there, so extrapolating that velocity by the rocket's flight time gives the right angular lead (hitscan only leads by the observation lag). Aim noise, the weapon's spread and a slow tracking wobble keep hitscan bots beatable. Rockets aim at the feet.
 - **Line of sight**: before firing, the bot samples the geodesic to its target (and the led aim line) against `solidAt`; if scenery is in the way it holds fire and advances/strafes instead, giving up on a target after 2.5 s blocked.
 - **Skill**: each bot rolls its own reaction time (0.25–0.75 s before the first shot at a new target), aim noise, strafe rhythm, fire rate and lead accuracy.
 - Hits: bot hitscan is resolved on the server against current positions (authoritative, no rewind) and relayed as `fire` for the visuals. Bot rockets are simulated on the server, sent as `shot`, and detonate with a `boom`; human victims work out their own splash from it (as for human rockets, `by` = bot id so bots score), bots in the blast are damaged by the server. A human's client reports its own projectiles hitting a bot as `{t:'npc', kind:'bot'}`. A dead bot is sent with `dead: true` for 2 s, then respawns with 1 s of protection.
 - Debug knobs: `HYPO_BOT_STATS=1` logs shots and hits per weapon and line-of-sight holds every 5 s; `HYPO_BOT_LEAD=0` turns leading off; `HYPO_BOTS=n` sets the people-per-world target (0 = no bots).
-- **Health pickups**: glowing green orbs at each world's layout pickup sites (also on the minimap). Walk into one below full health to heal 40 (max 100); it comes back after 15 s. Availability is in the snapshot as `k: {world: [bool…]}`; the client asks with `{t:'pickup'}`, the server checks distance and replies `picked`. Bots grab orbs they happen to walk over.
+- **Item availability** is in the snapshot as `k: {world: [bool…]}`, one per `layout().pickups` site (see Items above).
 
 ## Audio
 

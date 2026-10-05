@@ -4,7 +4,8 @@
 // rockets are simulated here, relayed as 'shot', and detonate with a 'boom'
 // from which human victims work out their own splash (bots get theirs here).
 //
-// Each bot picks the nearest opponent and a weapon for the range, leads it
+// Each bot picks the nearest opponent and a weapon for the range (among those
+// it has ammo for), now and then heads for an item it wants, leads its target
 // from its observed velocity, holds fire while scenery blocks the geodesic to
 // it, and has its own skill (reaction time, aim noise and wobble, strafe rhythm).
 
