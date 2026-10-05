@@ -145,7 +145,7 @@ function trace(v, B, wep) {
     if (!r.M || r.w !== v.key || r.dead) continue;
     const a = enter(sp, Binv, G.centerOf(v, r.M, r.y), v.dim.hitR), b = enter(sp, Binv, sp.lift(pos(r.M), (r.y + HEAD.y) * sc), HEAD.r * sc);
     const t = a < 0 ? b : b < 0 ? a : Math.min(a, b);
-    if (t >= 0 && t < len) hits.push({ id, t });
+    if (t >= 0 && t < len) hits.push({ id, t, head: b >= 0 && b <= t }); // head: the head sphere is what the ray met first
   }
   hits.sort((x, y) => x.t - y.t);
   if (!wep.pierce && hits.length) { hits.length = 1; len = hits[0].t; }
@@ -200,7 +200,7 @@ export function fireWeapon() {
     const tr = trace(v, F, wep);
     lens.push(tr.len);
     for (const h of tr.hits) {
-      hits.push({ id: h.id, dmg: wep.dmg });
+      hits.push(h.head ? { id: h.id, dmg: wep.dmg, head: true } : { id: h.id, dmg: wep.dmg });
       const p = rayPoint(sp, F, h.t), o = dmgBy.get(h.id);
       dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || p });
     }
@@ -252,7 +252,7 @@ function fireRocket(v) {
   const me = G.me, sp = v.sp, sc = v.W.scale;
   const B = sp.renorm(mul(mul(mul(camFrame(), sp.trans(0, MUZ[0] * sc * 0.6)), sp.trans(1, MUZ[1] * sc * 0.6)), sp.trans(2, MUZ[2] * sc)));
   const bid = `${G.myId}:${seq++}`;
-  G.bullets.push({ w: me.w, B, age: 0, owner: G.myId, bid: `${bid}.0`, wep: 'rl', rgb: hexRGB(G.myColor) });
+  G.bullets.push({ w: me.w, w0: me.w, B, age: 0, owner: G.myId, bid: `${bid}.0`, wep: 'rl', rgb: hexRGB(G.myColor) });
   G.net({ t: 'shot', w: me.w, wep: 'rl', frames: [Array.from(B)], bid });
   sfx('rl');
 }
@@ -278,7 +278,8 @@ export function stepRocket(b, dt) {
   if (!at && b.w === G.me.w && b.age > 0.4 && near(G.centerOf(v, G.me.M, G.me.y), v.dim.hitR)) at = bp;
   if (!at) return;
   b.dead = true;
-  const msg = { t: 'boom', w: b.w, p: Array.from(at), bid: b.bid, wep: 'rl' };
+  // far/ported feed the announcer's round-the-world call
+  const msg = { t: 'boom', w: b.w, p: Array.from(at), bid: b.bid, wep: 'rl', far: Math.round(b.age * wep.speed * sc * 1000) / 1000, ported: b.w !== b.w0 };
   G.net(msg);
   onBoom({ ...msg, id: G.myId });
 }

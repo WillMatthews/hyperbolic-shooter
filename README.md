@@ -60,13 +60,35 @@ The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, 
 - **Death cam**: when fragged you see "FRAGGED BY *name* — *weapon*" for 2.5 s from above and behind where you fell, turned towards your killer if they are in the same world. You are hidden from others (`dead` in your state) and get one second of spawn protection afterwards (cyan tint).
 - Name tags and portal labels hide when far away or behind scenery (the sight line is sampled against the scenery every 0.1 units).
 
+## Announcer
+
+The Unreal Tournament announcer. The server (`announcer.js`, called once from `damage()` per frag) tracks each player's spree (kills since their last death) and multi-kill chain (kills within 3 s of the previous one) and sends `{t:'announce', key, who:{id, name, color}, to?}`:
+
+| Event | Key(s) | Who hears it |
+|---|---|---|
+| First kill of the match (since start, or since the last human left) | `first_blood` | everyone |
+| Chain of 2, 3, 4, 5, 6, 7+ | `double_kill` `multi_kill` `mega_kill` `ultra_kill` `monster_kill` `ludicrous_kill` | the killer |
+| Spree of 5, 10, 15, 20, 25, 30 (also a feed line) | `killing_spree` `rampage` `dominating` `unstoppable` `godlike` `wicked_sick` | everyone |
+| Ending someone's spree of 5+ (feed: "X ended Y's rampage") | `spree_ended` | the killer |
+| Killing whoever last killed you | `payback` | the killer |
+| Railgun or machinegun kill whose last volley met the head sphere first (the shooter's trace flags `head: true`; trusted like the rest of the claim) | `headshot` | the killer |
+| Top scorer changes (sole top score above 0; a tie keeps the old leader) | `lead_taken` / `lead_lost` | the new / old leader |
+| The rocket went through a portal before it hit, or in spherical space the ray or rocket travelled more than π (half way round the universe) | `round_the_world` | everyone |
+| Otherwise: the killer came through a portal under 1 s ago, or the victim did and a rocket finished them | `non_euclidean` | everyone |
+
+Bots earn them too (only the broadcast ones are heard). Rocket booms carry `far` (path length) and `ported` for the specials; hitscan uses the lag-compensated ray distance.
+
+The client (`public/announcer.js`) plays one clip at a time through the master volume, ducking the other sounds: multi-kills before sprees before first blood before the rest, your own before other people's, anything waiting over 2.5 s dropped, and a newer multi-kill or spree replaces a queued one (a double then a multi plays just the multi). Your own events show big centred text; other people's sprees a smaller line. "Prepare… Fight!" plays once when you join. Settings → **announcer** turns it all off.
+
+**Custom clips**: drop files named after the keys (`rampage.wav`, `double_kill.ogg`, …, `.wav`/`.ogg`/`.mp3`) into `public/sfx/announcer-custom/` (gitignored). The server lists that folder at `GET /sfx/announcer-custom/`; a custom clip replaces the generated `public/sfx/announcer/<key>.mp3`, any missing key falls back to it, and `prepare` plays only if you supply it. Clips are fetched and decoded on the first click or key press; `hypo.announcer()` in the console shows which file each key uses.
+
 ## How it works
 
 - `public/geom.js` — shared math (client + server). Points are 4-vectors, isometries 4×4 matrices: hyperboloid model (K=−1), homogeneous coords (K=0), unit 3-sphere (K=+1). Builds the floor tiling by BFS over edge half-turns.
 - `public/weapons.js` — the arsenal: switching, hitscan tracing, rockets/splash, the first-person view models (walk bob, mouse sway) and the weapon bar. `public/fx.js` — transient weapon effects (tracers, rails, lightning, sparks, smoke, flashes).
 - `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings.
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
-- `bots.js` — server-side bots (see below). `pickups.js` — health-pickup availability.
+- `bots.js` — server-side bots (see below). `pickups.js` — health-pickup availability. `announcer.js` — kill streaks and announcer events.
 - `server.js` — static files + WebSocket rooms. Clients own their movement, victims report projectile hits (first report per bullet wins), hitscan hits are claimed by the shooter and checked with lag compensation; the server runs bots and score at 30 Hz.
 - `public/netcode.js` — shared by client and server: message rounding, geodesic interpolation, timeline sampling, the hitscan ray test and the client clock.
 
@@ -94,7 +116,7 @@ Trust model is "friends on a LAN": movement is not validated beyond shape checks
 
 ## Audio
 
-Everything is synthesised in `public/audio.js` (no asset files): filtered noise bursts plus a pitched body per weapon, a low boom with a sub thump for rockets, a resonant zap for the railgun, a looping crackle while the lightning gun is held, Q3-style hit beeps pitched by damage and a kill chime, soft UI blips. All sounds go through a master gain (`setVolume`) and a compressor, with a short feedback-delay room. The AudioContext is only created on the first click or key press.
+Everything except the announcer is synthesised in `public/audio.js` (no asset files): filtered noise bursts plus a pitched body per weapon, a low boom with a sub thump for rockets, a resonant zap for the railgun, a looping crackle while the lightning gun is held, Q3-style hit beeps pitched by damage and a kill chime, soft UI blips. All sounds go through a master gain (`setVolume`) and a compressor, with a short feedback-delay room. The AudioContext is only created on the first click or key press.
 
 - **Spatial**: world-positioned sounds (shots, explosions, pickups taken by others, portal whooshes) pan by their camera-space direction and fade with geodesic distance. The falloff follows the area of the wavefront sphere: intensity ∝ 1/sinh²d in hyperbolic space (exponential; distant fights go quiet fast), 1/d² in euclidean, 1/sin²d in spherical, where a sound gets *louder* again near its antipode because it refocuses there, like light. Clamped to 1 near the source, with a 0.03 floor.
 - **Ambience**: a per-world bed of detuned oscillators and filtered noise (eerie in H/H4, airy in E, warm in S/S1), crossfaded over 1.5 s on every world change.
