@@ -14,6 +14,7 @@ import { WebSocketServer } from 'ws';
 import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
 import { layout, MAX_DMG, PLAYER, ARSENAL } from './public/shared.js';
 import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
+import { setWorldLookup } from './public/portalgeo.js';
 import { createBots } from './bots.js';
 import { createPickups } from './pickups.js';
 
@@ -33,10 +34,13 @@ const RATE = 150, BURST = 300; // messages per second per client, sustained / bu
 
 const worlds = Object.fromEntries(
   Object.values(WORLDS).map((world) => {
-    const tiling = buildTiling(world);
-    return [world.key, { key: world.key, world, sp: new Space(world.K), tiling, layout: layout(world, tiling) }];
+    const tiling = buildTiling(world), L = layout(world, tiling);
+    // W/T/L/dim alias the client WorldView's names so movement.js and portalgeo.js run here too
+    const dim = Object.fromEntries(Object.entries(PLAYER).map(([k, v]) => [k, k === 'maxHp' ? v : v * world.scale]));
+    return [world.key, { key: world.key, world, sp: new Space(world.K), tiling, layout: L, W: world, T: tiling, L, dim }];
   }),
 );
+setWorldLookup((k) => worlds[k]);
 const players = new Map(); // id → player
 const gone = new Set();    // bullet ids already claimed by a hit
 let nextId = 1;

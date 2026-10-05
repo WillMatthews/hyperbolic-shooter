@@ -3,77 +3,21 @@
 // through glues the source frame onto the destination frame (offsets scaled by
 // the ratio of world scales, so player units are preserved): you come out on
 // the far side of the destination portal, and looking through a portal shows
-// what lies on the far side of its partner.
+// what lies on the far side of its partner. The geometry (crossing, carrying,
+// hitscan continuation) is in portalgeo.js, shared with the server.
 
 import { ORIGIN, mul, pos, transfer, fmtK } from './geom.js';
+import { setWorldLookup, destOf, hop, bulletHop, blocked } from './portalgeo.js';
 import { PORTAL } from './shared.js';
 import { gl, beginPass, draw, R } from './render.js';
 import { drawSky } from './sky.js';
 import { getWorld } from './world.js';
 
 const WHITE = [1, 1, 1];
-const POST_X = PORTAL.w + 0.03, POST_R = 0.09;
 const css = (c) => `rgb(${c.map((x) => Math.round(x * 255)).join(',')})`;
 
-export function destOf(p) {
-  const v = getWorld(p.dest);
-  return [v, v.L.portals[p.destSlot]];
-}
-
-const tanS = (sp, d) => sp.S(d) / sp.C(d);
-
-// Did a point moving a → b (4-vectors in world v) pass through p's opening?
-// Local w > 0 keeps spherical antipodes out; q0/q3 is tan(Fermi x) in the plane.
-// Ending on the plane counts; starting on it doesn't, so an arrival exactly on
-// the partner's plane can't bounce straight back.
-function crossed(v, p, a, b) {
-  const sp = v.sp, sc = v.W.scale;
-  const qa = sp.apply(p.Pinv, a), qb = sp.apply(p.Pinv, b);
-  const side = (z) => (z > 1e-7 ? 1 : z < -1e-7 ? -1 : 0), sa = side(qa[2]);
-  if (qa[3] <= 0 || qb[3] <= 0 || !sa || side(qb[2]) === sa) return false;
-  const h = sp.height(qb);
-  return Math.abs(qb[0] / qb[3]) < tanS(sp, PORTAL.w * sc) && h > -0.01 * sc && h < PORTAL.h * sc;
-}
-
-// Carry frame M through portal p of world v.
-function carry(v, p, M) {
-  const [dv, dp] = destOf(p);
-  const k = dv.W.scale / v.W.scale;
-  return { dest: p.dest, k, M: transfer(v.sp, p.Pinv, dv.sp, dp.P, M, k) };
-}
-
-// The player moved from point a to frame M: did they step through a portal?
-export function hop(v, a, M) {
-  for (const p of v.L.portals) {
-    if (!crossed(v, p, a, pos(M))) continue;
-    const h = carry(v, p, M);
-    getWorld(h.dest).sp.planeFix(h.M);
-    return h;
-  }
-  return null;
-}
-
-// Move bullet b (which was at point a) into the next world if it crossed an opening.
-export function bulletHop(b, a) {
-  const v = getWorld(b.w);
-  for (const p of v.L.portals) {
-    if (!crossed(v, p, a, pos(b.B))) continue;
-    const h = carry(v, p, b.B);
-    b.w = h.dest; b.B = h.M;
-    return true;
-  }
-  return false;
-}
-
-// Are the portal posts in the way of a player standing at floor point pt?
-export function blocked(v, pt) {
-  const sp = v.sp, sc = v.W.scale;
-  for (const p of v.L.portals) {
-    p.posts ||= [-1, 1].map((s) => sp.apply(p.P, sp.fermi(s * POST_X * sc, 0, 0)));
-    for (const q of p.posts) if (sp.dist(q, pt) < POST_R * sc) return true;
-  }
-  return false;
-}
+setWorldLookup(getWorld);
+export { destOf, hop, bulletHop, blocked };
 
 const SAMPLES = [[-1, 0], [1, 0], [-1, 1], [1, 1], [0, 0.5]];
 
