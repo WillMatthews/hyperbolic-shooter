@@ -7,21 +7,13 @@
 
 import { ORIGIN, mul, pos, transfer, fmtK } from './geom.js';
 import { PORTAL } from './shared.js';
-import { gl, program, beginPass, draw, R } from './render.js';
+import { gl, beginPass, draw, R } from './render.js';
+import { drawSky } from './sky.js';
 import { getWorld } from './world.js';
 
 const WHITE = [1, 1, 1];
 const POST_X = PORTAL.w + 0.03, POST_R = 0.09;
 const css = (c) => `rgb(${c.map((x) => Math.round(x * 255)).join(',')})`;
-
-// Fullscreen triangle at the far plane, for filling an opening with sky.
-const FILL = gl && program(`#version 300 es
-void main() { gl_Position = vec4(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID >> 1) * 4 - 1), 1.0, 1.0); }`,
-`#version 300 es
-precision mediump float;
-uniform vec3 uCol;
-out vec4 o;
-void main() { o = vec4(uCol, 1.0); }`, ['uCol']);
 
 export function destOf(p) {
   const v = getWorld(p.dest);
@@ -86,7 +78,7 @@ export function blocked(v, pt) {
 const SAMPLES = [[-1, 0], [1, 0], [-1, 1], [1, 1], [0, 0.5]];
 
 // After the current world is drawn: for each portal in view, stencil its
-// opening, wipe it to the destination's sky at far depth, draw the
+// opening, paint the destination's sky into it at far depth, draw the
 // destination world inside it (clipped to the far side of the partner
 // portal), then put the opening's own depth back. No recursion.
 // C is the camera frame, V = inv(C); renderWorld(v, V, sign, clip) draws a world.
@@ -115,20 +107,15 @@ export function renderPortals(v, C, V, renderWorld) {
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
     gl.colorMask(true, true, true, true);
     gl.depthMask(true);
-    gl.depthFunc(gl.ALWAYS);
-    gl.useProgram(FILL.p);
-    gl.uniform3fv(FILL.U.uCol, dv.W.sky);
-    gl.bindVertexArray(null);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.depthFunc(gl.LESS);
+    const C2 = transfer(sp, p.Pinv, dv.sp, dp.P, C, dv.W.scale / sc), V2 = dv.sp.inv(C2);
+    drawSky(dv, C2, V2);
 
-    const C2 = transfer(sp, p.Pinv, dv.sp, dp.P, C, dv.W.scale / sc);
     // row 2 of (partner frame)⁻¹·camera' is the partner's local z in camera
     // coords; keep the side opposite the camera
     const Q = mul(dp.Pinv, C2), s = Q[14] > 0 ? -1 : 1;
     const clip = [Q[2] * s, Q[6] * s, Q[10] * s, Q[14] * s];
     R.skip = dp;
-    for (const sign of dv.W.K > 0 ? [1, -1] : [1]) renderWorld(dv, dv.sp.inv(C2), sign, clip);
+    for (const sign of dv.W.K > 0 ? [1, -1] : [1]) renderWorld(dv, V2, sign, clip);
     R.skip = null;
 
     gl.colorMask(false, false, false, false);

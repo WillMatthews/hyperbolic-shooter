@@ -1,0 +1,161 @@
+// HUD: crosshair, hit markers, damage-direction arcs (one 2D overlay canvas),
+// HP/score readout, kill feed, scoreboard, death screen, spawn shield, and
+// the line-of-sight test that hides floating labels behind scenery.
+
+import { WORLDS, solidAt, pos, fmtK } from './geom.js';
+import { WEAPONS } from './shared.js';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+const fx = $('hudfx'), ctx = fx.getContext('2d');
+
+export const wepName = (k) => WEAPONS[k]?.name || (k === 'drone' ? 'Drone' : String(k || ''));
+
+// ---------------------------------------------------------------- overlay
+
+let hitT = 9, hitKill = false;
+let hurts = []; // {w, p, age}: world point the damage came from
+
+export function hitMarker(kill) {
+  hitKill = kill || (hitKill && hitT < 0.5); // a plain hit doesn't cancel a kill marker
+  hitT = 0;
+}
+export function hurtFrom(w, p) {
+  hurts.push({ w, p, age: 0 });
+  if (hurts.length > 6) hurts.shift();
+}
+export function clearHurts() { hurts = []; }
+
+// me: {M, w}; sp: the space me is in; recoil 0..1; hide: no crosshair (death cam)
+export function drawOverlay(dt, me, sp, recoil, hide) {
+  const dpr = Math.min(2, devicePixelRatio || 1), W = innerWidth, H = innerHeight;
+  if (fx.width !== Math.round(W * dpr) || fx.height !== Math.round(H * dpr)) { fx.width = Math.round(W * dpr); fx.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const cx = W / 2, cy = H / 2;
+  hitT += dt;
+
+  // damage arcs: bearing of the source in my body frame, 0 = straight ahead
+  hurts = hurts.filter((h) => (h.age += dt) < 1 && h.w === me.w);
+  if (hurts.length) {
+    const Vp = sp.inv(me.M);
+    for (const h of hurts) {
+      const q = sp.apply(Vp, h.p), a = Math.atan2(q[0], -q[2]) - Math.PI / 2, al = 1 - h.age;
+      const R = Math.min(W, H) * 0.16;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = `rgba(255, 40, 40, ${0.25 * al})`;
+      ctx.lineWidth = 16;
+      ctx.beginPath(); ctx.arc(cx, cy, R, a - 0.42, a + 0.42); ctx.stroke();
+      ctx.strokeStyle = `rgba(255, 70, 60, ${0.9 * al})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(cx, cy, R, a - 0.34, a + 0.34); ctx.stroke();
+    }
+  }
+  if (hide) return;
+
+  // crosshair, blooming open after a shot
+  const gap = 4 + 9 * recoil, len = 6;
+  ctx.lineCap = 'butt';
+  for (const [w, col] of [[4, 'rgba(0,0,0,0.45)'], [2, 'rgba(255,244,220,0.92)']]) {
+    ctx.strokeStyle = col;
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      ctx.moveTo(cx + dx * gap, cy + dy * gap);
+      ctx.lineTo(cx + dx * (gap + len), cy + dy * (gap + len));
+    }
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,244,220,0.9)';
+  ctx.fillRect(cx - 1, cy - 1, 2, 2);
+
+  // hit marker: an X, red and bigger on a kill
+  const life = hitKill ? 0.5 : 0.25;
+  if (hitT < life) {
+    const al = 1 - hitT / life, s0 = hitKill ? 9 : 6, s1 = s0 + (hitKill ? 9 : 5) + 4 * (hitT / life);
+    for (const [w, col] of [[hitKill ? 6 : 4, `rgba(0,0,0,${0.4 * al})`], [hitKill ? 3.5 : 2, hitKill ? `rgba(255,50,50,${al})` : `rgba(255,255,255,${al})`]]) {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = w;
+      ctx.beginPath();
+      for (const [dx, dy] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+        ctx.moveTo(cx + dx * s0 * 0.707, cy + dy * s0 * 0.707);
+        ctx.lineTo(cx + dx * s1 * 0.707, cy + dy * s1 * 0.707);
+      }
+      ctx.stroke();
+    }
+  }
+}
+
+// ---------------------------------------------------------------- readouts
+
+let lastHp = -1, lastLine = '';
+export function drawStats(me, name) {
+  const hp = Math.max(0, Math.round(me.hp));
+  if (hp !== lastHp) {
+    lastHp = hp;
+    $('hpnum').textContent = hp;
+    $('hpfill').style.width = `${hp}%`;
+    $('hp').classList.toggle('low', hp < 30);
+  }
+  const line = `<b>${esc(name)}</b> &nbsp;score <b>${me.score}</b> &nbsp;K <b>${me.kills || 0}</b> &nbsp;D <b>${me.deaths}</b>`;
+  if (line !== lastLine) { lastLine = line; $('scoreline').innerHTML = line; }
+}
+
+export function addFeed(msg) {
+  const d = document.createElement('div'), k = msg.kill;
+  if (k) {
+    const who = (p) => `<b style="color:${esc(p.color)}">${esc(p.name)}</b>`;
+    d.innerHTML = k.a
+      ? `${who(k.a)} <span class="wep">${esc(wepName(k.wep))}</span> ${who(k.v)}`
+      : `<span class="wep">${esc(wepName(k.wep))}</span> ${who(k.v)}`;
+  } else {
+    d.className = 'note';
+    d.textContent = msg.text;
+  }
+  const feed = $('feed');
+  feed.prepend(d);
+  while (feed.children.length > 6) feed.lastChild.remove();
+}
+
+// rows: {name, color, score, kills, deaths, w, bot, me}
+export function drawScores(show, rows) {
+  const el = $('scores');
+  el.style.display = show ? 'block' : 'none';
+  if (!show) return;
+  const groups = Object.values(WORLDS).map((W) => ({ W, rows: rows.filter((r) => r.w === W.key).sort((a, b) => b.score - a.score) })).filter((g) => g.rows.length);
+  el.innerHTML = `<table><tr><th>player</th><th>K</th><th>D</th><th>score</th></tr>${groups.map(({ W, rows }) =>
+    `<tr class="grp"><td colspan="4">${W.name} <span>K = ${fmtK(W)}</span></td></tr>${rows.map((r) =>
+      `<tr class="${r.me ? 'me' : ''}"><td style="color:${esc(r.color)}">${esc(r.name)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${r.kills || 0}</td><td>${r.deaths}</td><td>${r.score}</td></tr>`).join('')}`).join('')}</table>`;
+}
+
+export function showDeath(title, sub) {
+  $('death-title').textContent = title;
+  $('death-sub').textContent = sub;
+  $('death').style.display = 'block';
+}
+export function deathCountdown(t) { $('death-count').textContent = t > 0 ? `respawning in ${t.toFixed(1)}` : ''; }
+export function hideDeath() { $('death').style.display = 'none'; }
+export function shield(a) { $('shield').style.opacity = a; }
+
+// ---------------------------------------------------------------- label visibility
+
+// Is camera-space point p (camera frame C in world v) hidden behind scenery?
+// Samples the geodesic from the eye every ~0.1 player units (normalising a
+// linear blend of the end points stays on the geodesic in all three models).
+// Results are cached per key for a few frames; the last stretch is skipped so
+// the label's own avatar never hides it.
+const seen = new Map();
+export function labelHidden(key, v, C, p) {
+  const now = performance.now(), c = seen.get(key);
+  if (c && now - c.t < 120) return c.hidden;
+  const sp = v.sp, sc = v.W.scale, a = pos(C), b = sp.apply(C, p);
+  const n = Math.min(240, Math.ceil(sp.dist(a, b) / (0.1 * sc)));
+  let hidden = false;
+  for (let i = 1; i < n - 1 && !hidden; i++) {
+    const t = i / n;
+    hidden = solidAt(sp, v.T, sp.norm(a.map((x, k) => x * (1 - t) + b[k] * t)), sc);
+  }
+  seen.set(key, { t: now, hidden });
+  if (seen.size > 200) seen.clear();
+  return hidden;
+}
