@@ -25,7 +25,7 @@ export function lerpFrame(sp, A, B, t) {
   return sp.planeFix(mul(mul(A, sp.transl([v[0] * t, v[1] * t, v[2] * t])), sp.rot(0, 2, th * t)));
 }
 
-const state = (s, M = s.m) => ({ M, y: s.y, pitch: s.pitch, w: s.w, dead: s.dead });
+const state = (s, M = s.m) => ({ M, y: s.y, pitch: s.pitch, w: s.w, dead: s.dead, crouch: !!s.crouch });
 
 // Can we blend between two samples, or is it a portal hop / respawn / gap?
 function joined(A, B, geo) {
@@ -55,7 +55,7 @@ export function sample(buf, t, geo, maxEx = EXTRAP_MAX) {
   const B = buf[a + 1];
   if (!joined(A, B, geo)) return state(A);
   const f = (t - A.ts) / (B.ts - A.ts);
-  return { M: lerpFrame(geo(A.w).sp, A.m, B.m, f), y: A.y + (B.y - A.y) * f, pitch: (A.pitch ?? 0) + ((B.pitch ?? 0) - (A.pitch ?? 0)) * f, w: A.w, dead: A.dead };
+  return { M: lerpFrame(geo(A.w).sp, A.m, B.m, f), y: A.y + (B.y - A.y) * f, pitch: (A.pitch ?? 0) + ((B.pitch ?? 0) - (A.pitch ?? 0)) * f, w: A.w, dead: A.dead, crouch: !!(f < 0.5 ? A : B).crouch };
 }
 
 // drop samples older than keep ms before t, but always leave two

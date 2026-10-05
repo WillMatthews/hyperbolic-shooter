@@ -11,7 +11,7 @@
 // shooter ('boom'); each client then works out its own splash and knockback.
 
 import { ident, mul, pos, solidAt, propNear, TOWER_H } from './geom.js';
-import { ARSENAL, ARSENAL_ORDER, BARREL } from './shared.js';
+import { ARSENAL, ARSENAL_ORDER, BARREL, HEAD, spreadOffsets, headY } from './shared.js';
 import { gl, Builder, beginPass, draw } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, loop } from './audio.js';
@@ -26,7 +26,6 @@ const hexRGB = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255
 const SWITCH_T = 0.2;    // weapon raise time
 const BOOM_LIFE = 0.45;
 const SELF_SPLASH = 0.5; // own rockets hurt half as much (rocket jumps)
-const HEAD = { y: 0.26, r: 0.075 }; // head sphere on top of the body sphere (player units)
 const MUZ = [0.05, -0.045, -0.12];  // muzzle offset from the eye, player units
 const LG_RGB = [0.45, 0.65, 1];
 
@@ -44,7 +43,8 @@ const HOLD = { x: 0.078, y: -0.08, z: -0.2, yaw: -0.05 };
 const GS = 0.55; // view models are modelled big and shrunk to this scale
 
 let G = null;
-let seq = 0, lastWep = 'sg', kick = 0, flashT = 0, swapT = 0, wheelT = 0, lgT = 0, lgLen = 0;
+let seq = 0, lastWep = 'sg', kick = 0, flashT = 0, swapT = 0, wheelT = 0, lgT = 0, lgLen = 0, punchT = 0;
+const PUNCH_T = 0.14; // kill confirm: the view model jolts (the aim never moves)
 let bobPh = 0, walk = 0, swayX = 0, swayY = 0, lastPos = null, glowT = 0;
 const cd = Object.fromEntries(ARSENAL_ORDER.map((k) => [k, 0]));
 let booms = []; // {w, M, age}
@@ -79,6 +79,8 @@ export function initWeapons(ctx) {
 
 // crosshair bloom: just after firing, decaying to 0
 export const recoil = () => kick * 0.6;
+// a frag: a tiny hitstop-like jolt of the gun
+export const killPunch = () => { punchT = PUNCH_T; };
 
 export function selectWeapon(key) {
   const me = G.me;
@@ -161,7 +163,7 @@ function trace(v0, B0, wep) {
     const g = segs[i], v = g.v, sp = v.sp, sc = v.W.scale, Binv = sp.inv(g.B), found = [];
     for (const [id, r] of G.remotes) {
       if (!r.M || r.w !== g.w || r.dead) continue;
-      const a = enter(sp, Binv, G.centerOf(v, r.M, r.y), v.dim.hitR), b = enter(sp, Binv, sp.lift(pos(r.M), (r.y + HEAD.y) * sc), HEAD.r * sc);
+      const a = enter(sp, Binv, G.centerOf(v, r.M, r.y, r.crouch), v.dim.hitR), b = enter(sp, Binv, sp.lift(pos(r.M), r.y + headY(r.crouch) * sc), HEAD.r * sc);
       const t = a < 0 ? b : b < 0 ? a : Math.min(a, b);
       // head: the head sphere is what the ray met first
       if (t >= 0 && t < g.len) found.push({ id, t, w: g.w, p: rayPoint(sp, g.B, t), head: b >= 0 && b <= t });
@@ -192,23 +194,8 @@ function visualRay(sp, F, len, sc) {
 
 const camFrame = () => G.view.sp.renorm(G.camera());
 
-// Pellet frames around the view ray: the shotgun fires a ring pattern (one on
-// axis, the rest jittered round a cone), the machinegun a random disc.
-function pellets(B, wep, sp) {
-  const out = [];
-  for (let i = 0; i < wep.pellets; i++) {
-    let yaw = 0, pitch = 0;
-    if (wep.pellets > 1 && i > 0) {
-      const a = (TAU * (i - 1)) / (wep.pellets - 1) + Math.random() * 0.4, r = wep.spread * (0.45 + 0.55 * Math.random());
-      yaw = r * Math.cos(a); pitch = r * Math.sin(a);
-    } else if (wep.spread) {
-      const a = Math.random() * TAU, r = wep.spread * Math.sqrt(Math.random());
-      yaw = r * Math.cos(a); pitch = r * Math.sin(a);
-    }
-    out.push(sp.renorm(mul(mul(B, sp.rot(0, 2, yaw)), sp.rot(1, 2, pitch))));
-  }
-  return out;
-}
+// Pellet frames around the view ray (spreadOffsets in shared.js).
+const pellets = (B, wep, sp) => spreadOffsets(wep, Math.random, G.view.W).map(([yaw, pitch]) => sp.renorm(mul(mul(B, sp.rot(0, 2, yaw)), sp.rot(1, 2, pitch))));
 
 export function fireWeapon() {
   const me = G.me, key = me.wep, wep = ARSENAL[key], v = G.view, sp = v.sp;
@@ -237,13 +224,13 @@ export function fireWeapon() {
     for (const h of tr.hits) {
       hits.push(h.head ? { id: h.id, dmg: wep.dmg, head: true } : { id: h.id, dmg: wep.dmg });
       const o = dmgBy.get(h.id);
-      dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || h.p, w: o?.w || h.w });
+      dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || h.p, w: o?.w || h.w, head: o?.head || !!h.head });
     }
   }
   const hopped = hops.some((h) => h.length) ? hops : undefined;
   G.net({ t: 'fire', w: me.w, wep: key, frames: frames.map((F) => Array.from(F)), lens, hits, hops: hopped });
   shotFx({ id: G.myId, w: me.w, wep: key, frames, lens, hops: hopped, mine: true, hitAt: [...dmgBy.values()] });
-  for (const [id, h] of dmgBy) G.confirmHit(id, h.dmg, h.w === me.w ? h.p : null);
+  for (const [id, h] of dmgBy) G.confirmHit(id, h.dmg, h.w === me.w ? h.p : null, h.head && (key === 'mg' || key === 'rg')); // the ding is for the precise guns (as the announcer's)
   if (key === 'lg') { lgT = 0.09; lgLen = lens[0]; }
   else sfx(key);
 }
@@ -262,7 +249,7 @@ function shotFx({ id, w, wep, frames, lens, hops, mine, hitAt = [] }) {
       const sp = v.sp, sc = v.W.scale, last = k === chain.length - 1;
       used += g.len / sc;
       const { B, len } = k ? { B: g.B, len: g.len } : visualRay(sp, g.B, g.len, sc), end = rayPoint(sp, B, len);
-      const bodies = mine ? [] : [...G.remotes.values(), G.me].filter((r) => r.M && r.w === g.w && !r.dead).map((r) => G.centerOf(v, r.M, r.y));
+      const bodies = mine ? [] : [...G.remotes.values(), G.me].filter((r) => r.M && r.w === g.w && !r.dead).map((r) => G.centerOf(v, r.M, r.y, r.crouch));
       const flesh = (p) => hitAt.some((q) => q.w === g.w && sp.dist(p, q.p) < 0.05 * sc) || bodies.some((c) => sp.dist(p, c) < v.dim.hitR * 1.6);
       const struck = last && used < W0.range - 1e-3 && g.len < rayCap(v) - 1e-3, body = struck && flesh(end);
       if (wep === 'mg') {
@@ -328,8 +315,8 @@ export function stepRocket(b, dt) {
   const near = (c, r) => sp.dist(bp, c) < r + 0.06 * sc;
   let at = solid ? prev : b.age >= wep.life ? bp : null;
   if (!at) for (const r of G.remotes.values())
-    if (r.M && r.w === b.w && !r.dead && near(G.centerOf(v, r.M, r.y), v.dim.hitR)) { at = bp; break; }
-  if (!at && b.w === G.me.w && b.age > 0.4 && near(G.centerOf(v, G.me.M, G.me.y), v.dim.hitR)) at = bp;
+    if (r.M && r.w === b.w && !r.dead && near(G.centerOf(v, r.M, r.y, r.crouch), v.dim.hitR)) { at = bp; break; }
+  if (!at && b.w === G.me.w && b.age > 0.4 && near(G.centerOf(v, G.me.M, G.me.y, G.me.crouch), v.dim.hitR)) at = bp;
   if (!at) return;
   b.dead = true;
   // far/ported feed the announcer's round-the-world call
@@ -356,7 +343,7 @@ function onBoom(msg) {
   }
   if (msg.w !== me.w) return;
   sfxAt('boom', sp, sp.inv(G.camera()), p, sc, 1.3);
-  const f = falloff(sp.dist(p, G.centerOf(v, me.M, me.y)), v);
+  const f = falloff(sp.dist(p, G.centerOf(v, me.M, me.y, me.crouch)), v);
   if (f > 0 && !me.dead) {
     G.takeHit({ t: 'hit', by: msg.id, wep: 'rl', dmg: Math.round(wep.dmg * f * (mine ? SELF_SPLASH : 1)), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
     G.knock(p, wep.knock * f);
@@ -365,7 +352,7 @@ function onBoom(msg) {
   if (mine)
     for (const [id, r] of G.remotes) {
       if (!r.bot || r.dead || !r.M || r.w !== msg.w) continue;
-      const c = G.centerOf(v, r.M, r.y), fb = falloff(sp.dist(p, c), v);
+      const c = G.centerOf(v, r.M, r.y, r.crouch), fb = falloff(sp.dist(p, c), v);
       if (fb <= 0) continue;
       const dmg = Math.round(wep.dmg * fb);
       G.net({ t: 'npc', kind: 'bot', id, w: msg.w, wep: 'rl', dmg, bid: `${msg.bid}:b${id}` });
@@ -390,7 +377,7 @@ function onBarrel(msg) {
   }
   if (msg.w !== me.w) return;
   sfxAt('boom', sp, sp.inv(G.camera()), p, sc, 1.6);
-  const d = sp.dist(p, G.centerOf(v, me.M, me.y)), f = Math.max(0, 1 - Math.max(0, d - v.dim.hitR) / (BARREL.splash * sc));
+  const d = sp.dist(p, G.centerOf(v, me.M, me.y, me.crouch)), f = Math.max(0, 1 - Math.max(0, d - v.dim.hitR) / (BARREL.splash * sc));
   if (f > 0 && !me.dead) {
     G.takeHit({ t: 'hit', by: msg.by, wep: 'barrel', dmg: Math.round(BARREL.dmg * f), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
     G.knock(p, BARREL.knock * f);
@@ -409,6 +396,7 @@ export function updateWeapons(dt) {
   // cooldowns may dip just below 0 so a held trigger keeps the exact fire rate
   for (const k of ARSENAL_ORDER) cd[k] = Math.max(-0.03, cd[k] - dt);
   kick = Math.max(0, kick - dt * 5);
+  punchT = Math.max(0, punchT - dt);
   flashT -= dt;
   glowT += dt;
   const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, p = pos(me.M);
@@ -606,9 +594,11 @@ export function drawWeapons() {
   gl.clear(gl.DEPTH_BUFFER_BIT);
   beginPass(v, IDENT, 1);
   const k = kick * kick, bx = Math.sin(bobPh) * 0.0022 * walk, by = -Math.abs(Math.cos(bobPh)) * 0.0025 * walk;
-  const x = HOLD.x + bx - swayX * 0.008, y = HOLD.y + by + swayY * 0.006 - 0.1 * swapT / SWITCH_T, z = HOLD.z + 0.03 * k;
+  // kill punch: snaps back and down at once, then eases home
+  const pu = (punchT / PUNCH_T) ** 2;
+  const x = HOLD.x + bx - swayX * 0.008, y = HOLD.y + by + swayY * 0.006 - 0.1 * swapT / SWITCH_T - 0.012 * pu, z = HOLD.z + 0.03 * k + 0.035 * pu;
   const O = mul(mul(mul(mul(sp.trans(0, x * sc), sp.trans(1, y * sc)), sp.trans(2, z * sc)),
-    sp.rot(0, 2, HOLD.yaw + swayX * 0.06 + bx * 2)), sp.rot(1, 2, 0.16 * k - swayY * 0.05));
+    sp.rot(0, 2, HOLD.yaw + swayX * 0.06 + bx * 2 - 0.08 * pu)), sp.rot(1, 2, 0.16 * k - swayY * 0.05 + 0.22 * pu));
   const gm = m.guns[me.wep], pulse = 0.8 + 0.2 * Math.sin(glowT * 3) + 0.6 * k + (lgT > 0 ? 0.5 * Math.random() : 0);
   draw(gm.body, O, WHITE);
   draw(gm.glow, O, [pulse, pulse, pulse], { glow: 1 });

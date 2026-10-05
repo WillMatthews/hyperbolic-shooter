@@ -1,7 +1,7 @@
 // Menu: world cards with a live "who is here" line, and the settings panel
 // (mouse sensitivity, field of view, master volume, damage numbers, announcer,
-// kill feed, FPS/net readout) saved to localStorage. The crosshair has its own
-// section (crosshair.js).
+// kill feed, FPS/net readout, movement style) saved to localStorage. The
+// crosshair has its own section (crosshair.js).
 
 import { WORLDS, fmtK } from './geom.js';
 
@@ -17,6 +17,7 @@ const SLIDERS = [
   { k: 'announcer', label: 'announcer', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
   { k: 'feed', label: 'kill feed', min: 0, max: 2, step: 1, fmt: (v) => ['full', 'frags only', 'off'][v] },
   { k: 'netgraph', label: 'FPS / net readout (N)', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
+  { k: 'move', label: 'movement style', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'cpm (air control)' : 'vq3') },
 ];
 let S = null, changed = () => {};
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { /* storage blocked */ } };

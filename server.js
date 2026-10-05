@@ -13,7 +13,7 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
-import { layout, MAX_DMG, PLAYER, ARSENAL, BARREL, propSig } from './public/shared.js';
+import { layout, MAX_DMG, PLAYER, ARSENAL, BARREL, HEAD, propSig, bodyY, headY } from './public/shared.js';
 import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
 import { setWorldLookup, portalEnd } from './public/portalgeo.js';
 import { createBots } from './bots.js';
@@ -31,6 +31,7 @@ const COLORS = ['#ffcc33', '#4dd2ff', '#ff5c8a', '#7dff6b', '#c38bff', '#ff8c3a'
 const TICK = 1 / SNAP_HZ;
 const MAX_REWIND = 250;   // ms of lag compensation
 const HIT_TOL = 0.35;     // player units between a claimed victim and the ray
+const HIT_TOP = 0.02;     // ...and how far above the top of the head the ray may pass (crouching matters)
 const SPAWN_PROT = 1000;  // ms; matches the client's spawn protection
 const DEATH_GRACE = 500;  // ms a fragged client's stale 'alive' states are ignored
 const MAX_MSG = 16 * 1024;
@@ -62,7 +63,7 @@ const bad = (why) => (netStats.hitsBad[why] = (netStats.hitsBad[why] || 0) + 1);
 // the same ts, so rewinding with sample() reproduces what clients rendered.
 function record(p, ts) {
   p.hist ||= [];
-  p.hist.push({ ts, m: p.m && Float64Array.from(p.m), y: p.y, pitch: p.pitch, w: p.w, dead: !!p.dead });
+  p.hist.push({ ts, m: p.m && Float64Array.from(p.m), y: p.y, pitch: p.pitch, w: p.w, dead: !!p.dead, crouch: !!p.crouch });
   trim(p.hist, ts, 1000);
 }
 
@@ -113,7 +114,8 @@ function damage(victim, dmg, attacker, wep, info) {
   if (rules.oneHit && attacker && attacker !== victim) victim.hp = 0;
   else victim.hp -= absorb(victim, dmg); // armour first
   if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', id: victim.id, kill: victim.hp <= 0, dmg: Math.round(dmg) });
-  if (victim.hp > 0) return;
+  // everyone sees the victim flinch (the shooter already did, locally)
+  if (victim.hp > 0) return void broadcast({ t: 'fl', id: victim.id, by: attacker?.id ?? null, dmg: Math.round(dmg) }, victim.id);
   victim.deaths++;
   Object.assign(victim, kitFor(match.settings), { invDirty: true }); // respawn with the mode's loadout
   victim.diedAt = Date.now();
@@ -214,11 +216,14 @@ function onFire(shooter, msg) {
     if (!(dmg > 0) || dmg > wep.dmg + 1e-6) { bad('dmg'); continue; }
     const s = sample(v.hist || [], rt, geo);
     if (!s?.M || s.dead || s.w !== v.w) { bad('history'); continue; }
-    const VW = worlds[v.w], vsc = VW.world.scale, c = VW.sp.lift(pos(s.M), (s.y || 0) + PLAYER.body * vsc);
+    const VW = worlds[v.w], vsp = VW.sp, vsc = VW.world.scale, c = vsp.lift(pos(s.M), (s.y || 0) + bodyY(s.crouch) * vsc);
+    const top = (s.y || 0) + (headY(s.crouch) + HEAD.r + HIT_TOP) * vsc;
     let best = null;
     for (const g of mine) {
-      const along = rayHit(VW.sp, g.B, g.len + HIT_TOL * vsc, c, HIT_TOL * vsc);
-      if (along >= 0 && (!best || g.before + along > best.far)) best = { far: g.before + along, ported: g.w !== msg.w, from: pos(g.B) };
+      const along = rayHit(vsp, g.B, g.len + HIT_TOL * vsc, c, HIT_TOL * vsc);
+      // generous sideways (lag), strict over the head: a crouched victim ducks under a head-high ray
+      if (along < 0 || vsp.height(vsp.apply(g.B, [0, 0, -vsp.S(along), vsp.C(along)])) > top) continue;
+      if (!best || g.before + along > best.far) best = { far: g.before + along, ported: g.w !== msg.w, from: pos(g.B) };
     }
     if (!best) { bad('miss'); continue; }
     if (msg.wep === 'rg' && total.has(v)) continue; // the rail pierces: each victim once
@@ -303,7 +308,7 @@ function tick(dt) {
   broadcast({
     t: 'snap',
     ts,
-    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m && lean(p.m), pitch: r6(p.pitch), y: r6(p.y), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
+    p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m && lean(p.m), pitch: r6(p.pitch), y: r6(p.y), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead, ...(p.crouch && { c: 1 }) })),
     k: pickups.snapshot(),
     bd: barrels.snapshot(),
   });
@@ -388,6 +393,7 @@ wss.on('connection', (ws) => {
         me.pitch = Math.max(-2, Math.min(2, +msg.pitch || 0));
         me.y = Math.max(-10, Math.min(10, +msg.y || 0));
         if (typeof msg.wep === 'string') me.wep = msg.wep.slice(0, 12);
+        me.crouch = msg.c === 1;
         {
           // a client that hasn't heard it died yet still reports alive: don't let it be fragged twice
           const dead = !!msg.dead || Date.now() - (me.diedAt || 0) < DEATH_GRACE;

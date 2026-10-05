@@ -1,13 +1,14 @@
 import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
-import { ARSENAL, ITEMS, newKit, useful, propSig } from './shared.js';
+import { ARSENAL, ITEMS, newKit, useful, propSig, bodyY } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { clearFx, gibs } from './fx.js';
 import { getWorld, builtWorlds } from './world.js';
 import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
-import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil, onInventory, itemGun } from './weapons.js';
+import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil, onInventory, itemGun, killPunch } from './weapons.js';
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
+import * as marks from './marks.js';
 import { initSettings, refreshMenu, setSetting } from './menu.js';
 import { initCrosshair } from './crosshair.js';
 import * as netgraph from './netgraph.js';
@@ -15,7 +16,7 @@ import * as lobby from './lobby.js';
 import { initSpectate, resetSpectate, updateSpectate, spectateCamera, cycle as specCycle, toggleFree, S as spec, hiddenId, label as specLabel, target as specTarget } from './spectate.js';
 import { applyRules, rulesOf, INF_AMMO } from './modes.js';
 import { initAnnouncer, onAnnounce, setAnnouncer, joined, announcerDebug } from './announcer.js';
-import { pmove, applyKnock, speedQu } from './movement.js';
+import { pmove, applyKnock, speedQu, eyeHeight, STYLES } from './movement.js';
 import { createClock, sample, trim, lean, r6 } from './netcode.js';
 
 const $ = (id) => document.getElementById(id);
@@ -35,7 +36,7 @@ let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let pickups = {};                           // world key → [available, …] per layout item site
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
-const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1, feed: 0, netgraph: 0 };
+const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1, feed: 0, netgraph: 0, move: 0 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
 const FOLLOW_T = 2.5;                       // s after the death cam, watching, before respawning anyway
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
@@ -109,13 +110,37 @@ function hurt(by, wep, amount, from) {
   const src = wep !== 'rl' && wep !== 'barrel' && r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : from;
   if (src) hud.hurtFrom(me.w, src);
 }
-// My shot hit player `id` for dmg at world point p (in my world): marker, beep
-// pitched by damage, floating number. The server's 'hc' for it is then skipped.
-function confirmHit(id, dmg, p) {
-  hud.hitMarker(false);
+// My shot hit player `id` for dmg at world point p (in my world): marker
+// coloured by damage, beep pitched by it (plus a ding for a headshot), the
+// victim flinches, floating number. The server's 'hc' for it is then skipped.
+function confirmHit(id, dmg, p, head = false) {
+  marks.onHit(dmg, head);
   localHitT = performance.now();
   sfx('hit', 1, 0, dmg);
+  if (head) sfx('ding', 0.9);
+  flinch(id, myId);
   if (settings.dmgnums && p) hud.damageNumber(id, me.w, p, dmg);
+}
+
+// Hit flinch: the remote's avatar tilts away from whoever hit it and flashes
+// white for FLINCH_T. My own hits flinch at once; everyone else's arrive as
+// the server's 'fl' (mine come back too, and are skipped).
+const FLINCH_T = 0.22;
+function flinch(id, by, relayed = false) {
+  const r = remotes.get(id), now = performance.now();
+  if (!r?.M || (relayed && by === myId && now - (r.flinchAt || 0) < 300)) return;
+  const a = by === myId ? me : remotes.get(by), v = getWorld(r.w);
+  let phi = Math.random() * 2 * Math.PI; // unknown source: some direction
+  if (a?.M && a.w === r.w && v) { const q = v.sp.apply(v.sp.inv(r.M), pos(a.M)); phi = Math.atan2(q[0], -q[2]); }
+  Object.assign(r, { flinchAt: now, flinchBy: by, flinchPhi: phi });
+}
+// r's avatar frame and tint, flinching if it was just hit
+function avatarPose(v, r) {
+  const sp = v.sp, F = mul(r.M, sp.trans(1, r.y)), e = r.flinchAt ? 1 - (performance.now() - r.flinchAt) / (FLINCH_T * 1000) : 0;
+  if (e <= 0) return [F, r.rgb, 0];
+  const k = e * e, phi = r.flinchPhi || 0;
+  const G = mul(mul(mul(mul(F, sp.rot(0, 2, phi)), sp.trans(2, 0.035 * k * v.W.scale)), sp.rot(1, 2, 0.32 * k)), sp.rot(0, 2, -phi));
+  return [G, r.rgb.map((c) => c + (1 - c) * Math.min(1, 1.2 * e)), e];
 }
 
 // ---------------------------------------------------------------- networking
@@ -181,7 +206,7 @@ function onMsg(msg) {
         Object.assign(r, { name: p.name, color: p.color, rgb: hexRGB(p.color), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, wep: p.wep });
         if (r.buf.length && r.buf.at(-1).ts >= msg.ts) r.buf.length = 0;
         const g = geoOf(p.w);
-        r.buf.push({ ts: msg.ts, m: g && p.m ? g.sp.planeFix(Float64Array.from(p.m)) : null, y: +p.y || 0, pitch: +p.pitch || 0, w: p.w, dead: !!p.dead });
+        r.buf.push({ ts: msg.ts, m: g && p.m ? g.sp.planeFix(Float64Array.from(p.m)) : null, y: +p.y || 0, pitch: +p.pitch || 0, w: p.w, dead: !!p.dead, crouch: p.c === 1 });
         if (!r.w) interpolate(r, msg.ts);
       }
       for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
@@ -226,11 +251,14 @@ function onMsg(msg) {
     case 'hc': {
       // the server confirms a hit; my own hitscan/splash-on-bot hits already showed one
       const r = remotes.get(msg.id);
-      if (msg.kill) { hud.hitMarker(true); sfx('kill'); }
+      if (msg.kill) { marks.onKill(); sfx('kill'); killPunch(); }
       else if (performance.now() - localHitT > 250)
         confirmHit(msg.id, msg.dmg, r?.M && r.w === me.w ? centerOf(view, r.M, r.y) : null);
       break;
     }
+    case 'fl':
+      flinch(msg.id, msg.by, true);
+      break;
     case 'feed':
       hud.addFeed(msg);
       break;
@@ -314,7 +342,7 @@ function camera() {
   const sp = view.sp;
   if (me.spec || (me.dead && me.deadT <= 0)) { const C = spectateCamera(!me.spec); if (C) return C; }
   if (death) return deathCamera();
-  return mul(mul(me.M, sp.trans(1, view.dim.eye + me.y)), sp.rot(1, 2, me.pitch));
+  return mul(mul(me.M, sp.trans(1, eyeHeight(view, me) + me.y)), sp.rot(1, 2, me.pitch));
 }
 
 // Up and back from where I died, looking down at the spot — or toward the
@@ -351,7 +379,7 @@ const itemSound = (kind) => (kind === 'mh' ? 'mega' : ITEMS[kind]?.type || 'heal
 function hear(kind, w, p, vol = 1) {
   if (w === me.w) sfxAt(kind, view.sp, view.sp.inv(camera()), p, view.W.scale, vol);
 }
-const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
+const centerOf = (v, M, y = 0, crouch = false) => v.sp.lift(pos(M), y + bodyY(crouch) * v.W.scale);
 
 // death effect (fx.js): sparks, a burst of the player's colour, small gibs
 function explode(w, M, rgb, y = 0) {
@@ -383,9 +411,12 @@ function move(dt) {
     fwd: (on('KeyW') || on('ArrowUp') ? 1 : 0) - (on('KeyS') || on('ArrowDown') ? 1 : 0),
     side: (on('KeyD') ? 1 : 0) - (on('KeyA') ? 1 : 0),
     jump: on('Space'),
+    crouch: on('KeyC') || on('ControlLeft') || on('ControlRight'),
   };
+  me.style = STYLES[settings.move] || 'vq3';
   const ev = pmove(view, me, dt, cmd || null);
   if (ev.pad) sfx('pad');
+  if (ev.slide) sfx('slide', 0.8);
   if (ev.hop) {
     enterWorld(ev.hop.dest, ev.hop.M);
     announce(view);
@@ -444,7 +475,7 @@ let sendT = 0, lastSent = '', pingT = 0, pings = 0;
 function sendState(dt) {
   if (!ws || ws.readyState !== 1) return;
   sendT += dt;
-  const s = JSON.stringify({ t: 's', w: me.w, m: lean(me.M), pitch: r6(me.pitch), y: r6(me.y), wep: me.wep, dead: me.dead });
+  const s = JSON.stringify({ t: 's', w: me.w, m: lean(me.M), pitch: r6(me.pitch), y: r6(me.y), wep: me.wep, dead: me.dead, c: me.crouch ? 1 : 0 });
   if (me.spec) { /* not in the match: pings only */ } else if (sendT >= 0.1 || (s !== lastSent && sendT >= 1 / 60 - 0.002)) { ws.send(s); lastSent = s; sendT = 0; }
   // clock sync: a burst of pings at first, then one every 2 s
   if ((pingT -= dt) <= 0) { pingT = pings++ < 6 ? 0.25 : 2; net({ t: 'ping', c: performance.now() }); }
@@ -461,8 +492,8 @@ function renderWorld(v, V, sign, clip = null) {
   const m = v.meshes, sp = v.sp, sc = v.W.scale;
   const hide = (me.spec || me.dead) && hiddenId();
   for (const [id, r] of remotes)
-    if (r.M && r.w === v.key && !r.dead && id !== hide) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
-  if (sign < 0 && v === view && !clip && !me.dead && !me.spec) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
+    if (r.M && r.w === v.key && !r.dead && id !== hide) { const [F, tint, glow] = avatarPose(v, r); draw(r.crouch ? m.avatarCrouch : m.avatar, F, tint, { glow }); }
+  if (sign < 0 && v === view && !clip && !me.dead && !me.spec) draw(me.crouch ? m.avatarCrouch : m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
   v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   drawWeaponFx(v);
@@ -574,6 +605,7 @@ function drawHUD(C) {
   hud.drawStats(me, myName);
   hud.speedo(speedQu(view, me));
   hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead || me.spec);
+  marks.drawMarks(hudDt, me.dead || me.spec);
   const sp = view.sp, sc = view.W.scale;
   hud.drawDamageNumbers(hudDt, me.w, (p) => toScreen(sp.apply(V, p)));
   hudDt = 0;
@@ -671,6 +703,8 @@ function resume() {
 }
 canvas.addEventListener('click', () => { if (playing && document.pointerLockElement !== canvas) lock(); });
 $('clickhint').addEventListener('click', () => { if (playing) lock(); });
+// Ctrl crouches, and Ctrl+W can't be intercepted: ask before the tab closes mid-match
+addEventListener('beforeunload', (e) => { if (playing && me && !me.spec) e.preventDefault(); });
 document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement === canvas) return;
   if (wantPlay) { playing = false; wantPlay = false; firing = false; document.body.classList.remove('playing'); showMenu(); }
@@ -717,6 +751,7 @@ else {
 
 // console debugging: hypo.me, hypo.view, …
 window.hypo = { lobby: lobby.M, spec, clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
-  vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me) }),
+  vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me), ground: !!me.ground, crouch: !!me.crouch, slide: Math.max(0, me.slideT || 0), style: me.style || 'vq3' }),
+  flinch, marks,
   knock: (from, strength) => applyKnock(view, me, from, strength),
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };

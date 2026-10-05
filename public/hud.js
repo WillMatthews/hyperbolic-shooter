@@ -1,10 +1,11 @@
-// HUD: crosshair, hit markers, damage-direction arcs (one 2D overlay canvas),
+// HUD: crosshair, damage-direction arcs (one 2D overlay canvas; hit markers and
+// the kill confirm are marks.js, a layer above it),
 // floating damage numbers, HP/score readout, kill feed, scoreboard, death screen, spawn shield, and
 // the line-of-sight test that hides floating labels behind scenery.
 
 import { WORLDS, solidAt, pos, fmtK } from './geom.js';
 import { ARSENAL, ITEMS } from './shared.js';
-import { drawCrosshair, drawHitMarker } from './crosshair.js';
+import { drawCrosshair } from './crosshair.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -14,13 +15,8 @@ export const wepName = (k) => ARSENAL[k]?.name || String(k || '');
 
 // ---------------------------------------------------------------- overlay
 
-let hitT = 9, hitKill = false;
 let hurts = []; // {w, p, age}: world point the damage came from
 
-export function hitMarker(kill) {
-  hitKill = kill || (hitKill && hitT < 0.5); // a plain hit doesn't cancel a kill marker
-  hitT = 0;
-}
 export function hurtFrom(w, p) {
   hurts.push({ w, p, age: 0 });
   if (hurts.length > 6) hurts.shift();
@@ -34,7 +30,6 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
   const cx = W / 2, cy = H / 2;
-  hitT += dt;
 
   // damage arcs: bearing of the source in my body frame, 0 = straight ahead
   hurts = hurts.filter((h) => (h.age += dt) < 1 && h.w === me.w);
@@ -54,12 +49,8 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
   }
   if (hide) return;
 
-  // crosshair (crosshair.js), blooming open after a shot
+  // crosshair (crosshair.js), blooming open after a shot; hit and kill markers live in marks.js
   drawCrosshair(ctx, cx, cy, recoil);
-
-  // hit marker: an X in a colour that contrasts with the crosshair, bigger on a kill
-  const life = hitKill ? 0.5 : 0.25;
-  if (hitT < life) drawHitMarker(ctx, cx, cy, hitKill, hitT / life);
 }
 
 // ---------------------------------------------------------------- damage numbers
