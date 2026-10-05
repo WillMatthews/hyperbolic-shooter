@@ -21,6 +21,7 @@ const spreeLevel = (n) => Math.min(SPREE.length, Math.floor(n / 5)) - 1; // -1 b
 
 export function createAnnouncer({ players, send, broadcast, feed }) {
   let bloodied = false, leader = null; // leader: id of the sole top scorer
+  let teams = false;                   // team modes call the team lead instead (match.js)
   const st = new Map();                // id → {spree, chain, lastKill, nemesis}
   const of = (p) => st.get(p.id) || (st.set(p.id, { spree: 0, chain: 0, lastKill: 0, nemesis: null }), st.get(p.id));
   const who = (p) => ({ id: p.id, name: p.name, color: p.color });
@@ -29,6 +30,7 @@ export function createAnnouncer({ players, send, broadcast, feed }) {
 
   // The lead belongs to the sole top scorer (score > 0); a tie leaves it where it was.
   function lead() {
+    if (teams) return;
     const list = [...players.values()];
     const top = Math.max(...list.map((p) => p.score));
     const cur = players.get(leader);
@@ -76,7 +78,7 @@ export function createAnnouncer({ players, send, broadcast, feed }) {
   return {
     kill,
     // a new match: first blood again, streaks and the lead forgotten
-    reset() { bloodied = false; st.clear(); leader = null; },
+    reset(team = false) { bloodied = false; st.clear(); leader = null; teams = team; },
     // forget a player; a match with no humans left starts over (first blood again)
     leave(p) {
       st.delete(p.id);

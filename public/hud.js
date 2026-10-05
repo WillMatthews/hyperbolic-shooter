@@ -1,10 +1,11 @@
 // HUD: crosshair, damage-direction arcs (one 2D overlay canvas; hit markers and
 // the kill confirm are marks.js, a layer above it),
-// floating damage numbers, HP/score readout, kill feed, scoreboard, death screen, spawn shield, and
-// the line-of-sight test that hides floating labels behind scenery.
+// floating damage numbers, HP/score readout, kill feed, scoreboard, death screen, spawn shield, the
+// CTF compass, and the line-of-sight test that hides floating labels behind scenery.
 
 import { WORLDS, solidAt, pos, fmtK } from './geom.js';
 import { ARSENAL, ITEMS } from './shared.js';
+import { TEAM, TEAMS } from './modes.js';
 import { drawCrosshair } from './crosshair.js';
 
 const $ = (id) => document.getElementById(id);
@@ -51,6 +52,39 @@ export function drawOverlay(dt, me, sp, recoil, hide) {
 
   // crosshair (crosshair.js), blooming open after a shot; hit and kill markers live in marks.js
   drawCrosshair(ctx, cx, cy, recoil);
+  if (comp) drawCompass(cx, Math.min(H * 0.24, 150), comp);
+}
+
+// ---------------------------------------------------------------- CTF compass
+
+// {what, col, sub, yaw}: an arrow turned by yaw (0 = straight ahead), the
+// objective above and the distance (or the portal to take) below
+let comp = null;
+export function setCompass(c) { comp = c; }
+function drawCompass(x, y, c) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = '700 12px system-ui, sans-serif';
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillStyle = c.col;
+  ctx.strokeText(c.what, x, y - 26);
+  ctx.fillText(c.what, x, y - 26);
+  if (c.yaw !== null) {
+    ctx.translate(x, y);
+    ctx.rotate(c.yaw);
+    ctx.beginPath();
+    ctx.moveTo(0, -18); ctx.lineTo(12, 8); ctx.lineTo(0, 2); ctx.lineTo(-12, 8); ctx.closePath();
+    ctx.shadowColor = c.col; ctx.shadowBlur = 10;
+    ctx.stroke(); ctx.fill();
+    ctx.setTransform(Math.min(2, devicePixelRatio || 1), 0, 0, Math.min(2, devicePixelRatio || 1), 0, 0);
+    ctx.shadowBlur = 0;
+  }
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,244,220,0.85)';
+  ctx.strokeText(c.sub, x, y + 26);
+  ctx.fillText(c.sub, x, y + 26);
+  ctx.restore();
 }
 
 // ---------------------------------------------------------------- damage numbers
@@ -169,11 +203,20 @@ export function addFeed(msg) {
   while (feed.children.length > FEED_MAX) feed.lastChild.remove();
 }
 
-// rows: {name, color, score, kills, deaths, w, bot, me}
-export function drawScores(show, rows) {
+// rows: {name, color, score, kills, deaths, w, bot, me, team}; tsc: {red, blue}
+// in team modes (grouped by team with the team score), else grouped by world
+export function drawScores(show, rows, tsc = null) {
   const el = $('scores');
   el.style.display = show ? 'block' : 'none';
   if (!show) return;
+  if (tsc) {
+    el.innerHTML = `<table><tr><th>player</th><th>world</th><th>K</th><th>D</th><th>score</th></tr>${TEAMS.map((t) => {
+      const mine = rows.filter((r) => r.team === t).sort((a, b) => b.score - a.score);
+      return `<tr class="grp team" style="--tc:${TEAM[t].color}"><td colspan="4">${TEAM[t].name} team <span>${mine.length} player${mine.length === 1 ? '' : 's'}</span></td><td class="tsc">${tsc[t]}</td></tr>${mine.map((r) =>
+        `<tr class="${r.me ? 'me' : ''}"><td style="color:${esc(r.color)}">${esc(r.name)}${r.bot ? ' <small>bot</small>' : ''}</td><td><small>${esc(WORLDS[r.w]?.name || '')}</small></td><td>${r.kills || 0}</td><td>${r.deaths}</td><td>${r.score}</td></tr>`).join('')}`;
+    }).join('')}</table>`;
+    return;
+  }
   const groups = Object.values(WORLDS).map((W) => ({ W, rows: rows.filter((r) => r.w === W.key).sort((a, b) => b.score - a.score) })).filter((g) => g.rows.length);
   el.innerHTML = `<table><tr><th>player</th><th>K</th><th>D</th><th>score</th></tr>${groups.map(({ W, rows }) =>
     `<tr class="grp"><td colspan="4">${W.name} <span>K = ${fmtK(W)}</span></td></tr>${rows.map((r) =>

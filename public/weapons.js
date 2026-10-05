@@ -222,6 +222,7 @@ export function fireWeapon() {
     hops.push(tr.segs.slice(1).map((g) => ({ w: g.w, f: Array.from(g.B), len: g.len })));
     if (tr.keg) hits.push({ ...tr.keg, dmg: wep.dmg });
     for (const h of tr.hits) {
+      if (G.immune(h.id)) continue; // a teammate (friendly fire off): it stops the ray, nothing more
       hits.push(h.head ? { id: h.id, dmg: wep.dmg, head: true } : { id: h.id, dmg: wep.dmg });
       const o = dmgBy.get(h.id);
       dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || h.p, w: o?.w || h.w, head: o?.head || !!h.head });
@@ -351,7 +352,7 @@ function onBoom(msg) {
   // bots live on the server and can't take splash themselves: the shooter reports it
   if (mine)
     for (const [id, r] of G.remotes) {
-      if (!r.bot || r.dead || !r.M || r.w !== msg.w) continue;
+      if (!r.bot || r.dead || !r.M || r.w !== msg.w || G.immune(id)) continue;
       const c = G.centerOf(v, r.M, r.y, r.crouch), fb = falloff(sp.dist(p, c), v);
       if (fb <= 0) continue;
       const dmg = Math.round(wep.dmg * fb);

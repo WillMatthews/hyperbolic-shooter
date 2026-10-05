@@ -4,9 +4,10 @@
 import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos, ident } from './geom.js';
 import { GARDEN } from './garden.js';
 import { layout, PLAYER, PICKUP, PORTAL, ITEMS, BARREL } from './shared.js';
-import { Builder, draw, R } from './render.js';
+import { Builder, draw, R, gl } from './render.js';
 
 const WHITE = [1, 1, 1];
+const dim = new Map(); // flag colours, dimmed for the glowing cloth
 const IDENT = ident();
 const STONE = [0.42, 0.38, 0.48];
 
@@ -37,12 +38,41 @@ export class WorldView {
   // A player: an emissive outline hull a few pixels wide at any range (capped
   // near the body's size), then the body with its glowing band and visor.
   // crouch picks the squat mesh; glow (0..1) is the hit-flinch flash
-  drawAvatar(M, rgb, { crouch = false, glow = 0 } = {}) {
+  // accent: a personal colour (team modes paint the body in the team's) for
+  // a glowing headband
+  drawAvatar(M, rgb, { crouch = false, glow = 0, accent = null } = {}) {
     const sp = this.sp, sc = this.W.scale, Q = mul(R.V, M), mesh = crouch ? this.meshes.avatarCrouch : this.meshes.avatar;
     const d = sp.dist([Q[12], Q[13], Q[14], Q[15]], ORIGIN);
     const w = Math.min(0.06 * sc, Math.max(0.007 * sc, 0.004 * Math.abs(sp.S(d))));
     draw(mesh, M, rgb, { mat: 'outline', hull: w, hullC: this.hullC });
     draw(mesh, M, rgb, { mat: 'avatar', glow });
+    if (accent) draw(crouch ? this.meshes.bandCrouch : this.meshes.band, M, accent, { glow: 1 });
+  }
+
+  // A CTF flag: pole and glowing cloth (it waves a little), team colour.
+  // F is a floor frame (the stand, where it was dropped, or the carrier's
+  // back: see game.js); beacon adds a tall faint light column over it.
+  drawFlag(F, rgb, t, beacon = false) {
+    const sp = this.sp, m = this.meshes, sc = this.W.scale;
+    draw(m.flagPole, F, WHITE, { mat: 'metal', cull: 0.3 * sc });
+    // the cloth glows, but dimmed so bloom doesn't wash the team colour out to white
+    let c = dim.get(rgb);
+    if (!c) dim.set(rgb, (c = rgb.map((x) => x * 0.62)));
+    draw(m.flagCloth, mul(F, sp.rot(0, 2, 0.25 * Math.sin(t * 2.3))), c, { glow: 1, cull: 0.3 * sc });
+    if (!beacon) return;
+    // additive and depth-neutral, so it reads as light rather than a pole
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.depthMask(false);
+    draw(m.beacon, F, rgb, { glow: 1, alpha: 0.35 + 0.15 * Math.sin(t * 4) });
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+  // the flag stand at a base: a pedestal and a glowing ring in the team colour
+  drawStand(F, rgb, t) {
+    const m = this.meshes, sc = this.W.scale, g = 0.8 + 0.2 * Math.sin(t * 3);
+    draw(m.stand, F, WHITE, { mat: 'metal', cull: 0.3 * sc });
+    draw(m.standRing, F, [rgb[0] * g, rgb[1] * g, rgb[2] * g], { glow: 1, cull: 0.3 * sc });
   }
 
   buildMeshes() {
@@ -102,6 +132,35 @@ export class WorldView {
     avatarCrouch.box(-0.055, 0.055, 0.105, 0.205, -0.055, 0.055, WHITE);
     avatarCrouch.box(-0.045, 0.045, 0.135, 0.175, -0.062, -0.05, [0.08, 0.08, 0.1]);
     avatarCrouch.box(0.06, 0.09, 0.06, 0.09, -0.22, -0.02, [0.25, 0.25, 0.28]);
+    // the personal-colour headband for team modes, standing and crouched
+    const band = new Builder(sp, sc), bandCrouch = new Builder(sp, sc);
+    band.box(-0.058, 0.058, 0.285, 0.3, -0.058, 0.058, WHITE, 1, { unlit: true });
+    bandCrouch.box(-0.058, 0.058, 0.18, 0.195, -0.058, 0.058, WHITE, 1, { unlit: true });
+
+    // CTF: flag (pole + cloth along +x), its stand, and a beacon column
+    const flagPole = new Builder(sp, sc), flagCloth = new Builder(sp, sc);
+    flagPole.box(-0.008, 0.008, 0, 0.6, -0.008, 0.008, [0.85, 0.85, 0.9], 2);
+    flagPole.box(-0.016, 0.016, 0.6, 0.625, -0.016, 0.016, [1, 0.85, 0.4]);
+    const CW = 0.24, CH = 0.15, NC = 6;
+    for (let i = 0; i < NC; i++) { // a slight ripple baked in
+      const x0 = (CW * i) / NC, x1 = (CW * (i + 1)) / NC, z0 = 0.018 * Math.sin(i * 1.4), z1 = 0.018 * Math.sin((i + 1) * 1.4);
+      const top = (x) => 0.6 - 0.012 * x / CW, bot = (x) => 0.6 - CH + 0.02 * x / CW;
+      flagCloth.flatTri([x0, bot(x0), z0], [x1, bot(x1), z1], [x1, top(x1), z1], WHITE, [0, 0, 0], 1, { unlit: true });
+      flagCloth.flatTri([x0, bot(x0), z0], [x1, top(x1), z1], [x0, top(x0), z0], WHITE, [0, 0, 0], 1, { unlit: true });
+    }
+    const stand = new Builder(sp, sc), standRing = new Builder(sp, sc), NS = 24;
+    stand.box(-0.11, 0.11, 0, 0.03, -0.11, 0.11, [0.5, 0.52, 0.58], 2);
+    stand.box(-0.05, 0.05, 0.03, 0.06, -0.05, 0.05, [0.35, 0.36, 0.42]);
+    for (let i = 0; i < NS; i++) {
+      const a = (i / NS) * 2 * Math.PI, b = ((i + 1) / NS) * 2 * Math.PI, P = (r, th) => [r * Math.cos(th), 0.034, r * Math.sin(th)];
+      standRing.flatTri(P(0.075, a), P(0.1, a), P(0.1, b), WHITE, [0, 0, 0], 1, { unlit: true });
+      standRing.flatTri(P(0.075, a), P(0.1, b), P(0.075, b), WHITE, [0, 0, 0], 1, { unlit: true });
+      const Q = (r, th, y) => [r * Math.cos(th), y, r * Math.sin(th)];
+      standRing.flatTri(Q(0.2, a, 0.006), Q(0.24, a, 0.006), Q(0.24, b, 0.006), WHITE, [0, 0, 0], 1, { unlit: true });
+      standRing.flatTri(Q(0.2, a, 0.006), Q(0.24, b, 0.006), Q(0.2, b, 0.006), WHITE, [0, 0, 0], 1, { unlit: true });
+    }
+    const beacon = new Builder(sp, sc);
+    beacon.box(-0.01, 0.01, 0.62, 2.2, -0.01, 0.01, WHITE, 6, { unlit: true });
 
     // health orb: glowing sphere pierced by a bright white cross (green; the mega is big and blue)
     const orbOf = (R, hue) => {
@@ -231,7 +290,8 @@ export class WorldView {
 
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(), towerGlow: towerGlow.mesh(),
-      avatar: avatar.mesh(), avatarCrouch: avatarCrouch.mesh(), bullet: bullet.mesh(), orb, mega, pad: pad.mesh(),
+      avatar: avatar.mesh(), avatarCrouch: avatarCrouch.mesh(), band: band.mesh(), bandCrouch: bandCrouch.mesh(), bullet: bullet.mesh(), orb, mega, pad: pad.mesh(),
+      flagPole: flagPole.mesh(), flagCloth: flagCloth.mesh(), stand: stand.mesh(), standRing: standRing.mesh(), beacon: beacon.mesh(),
       jacket: jacket.mesh(), ammo: ammo.mesh(), ammoGlow: ammoGlow.mesh(), base: base.mesh(),
       arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),

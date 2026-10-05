@@ -1,5 +1,6 @@
 // Lobby and match-flow UI (plain DOM): players with ready ticks and the host's
-// crown, colour picker, match settings (editable by the host), chat, the
+// crown, colour picker, team picker (team modes), match settings (editable by
+// the host; each shows only for the modes it applies to), chat, the
 // start-world cards, READY / Start; while a match runs, its scoreboard with
 // Join / Spectate; the countdown, the match clock and frag lead in the HUD;
 // the intermission screen (podium, scoreboard with accuracy).
@@ -9,7 +10,7 @@
 
 import { WORLDS, fmtK } from './geom.js';
 import { ARSENAL_ORDER, ARSENAL } from './shared.js';
-import { MODES, SKILLS, DEFAULT_SETTINGS, rulesOf } from './modes.js';
+import { MODES, SKILLS, DEFAULT_SETTINGS, rulesOf, TEAM, TEAMS, teamsOn, ctfOn } from './modes.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -20,11 +21,19 @@ const name = (p) => `<b style="color:${esc(p.color)}">${esc(p.name)}</b>`;
 export const M = { phase: 'lobby', settings: { ...DEFAULT_SETTINGS }, host: 0, clients: [], board: null, results: null, world: 'E', colors: [], until: 0, live: 0 };
 let G = null; // {myId(), net(msg), inGame(), resume()}
 
+const lim = (a) => a.map((o) => (Array.isArray(o) ? o : [o, o]));
+const worldOpts = Object.values(WORLDS).map((w) => [w.key, w.name]);
+// when(settings): whether the field applies (hidden otherwise)
 const FIELDS = [
   { k: 'mode', label: 'mode', opts: Object.entries(MODES).map(([k, m]) => [k, m.name]) },
-  { k: 'fragLimit', label: 'frag limit', opts: [[0, 'none'], 5, 10, 15, 20, 25, 30, 50].map((o) => (Array.isArray(o) ? o : [o, o])) },
-  { k: 'timeLimit', label: 'time limit', opts: [[0, 'none'], 2, 5, 10, 15, 20, 30].map((o) => (Array.isArray(o) ? o : [o, `${o} min`])) },
-  { k: 'world', label: 'start world', opts: [['random', 'random'], ...Object.values(WORLDS).map((w) => [w.key, w.name])] },
+  { k: 'fragLimit', label: 'frag limit', opts: lim([[0, 'none'], 5, 10, 15, 20, 25, 30, 50]), when: (s) => !teamsOn(s) },
+  { k: 'teamFragLimit', label: 'team frag limit', opts: lim([[0, 'none'], 10, 20, 30, 50, 75, 100]), when: (s) => teamsOn(s) && !ctfOn(s) },
+  { k: 'capLimit', label: 'capture limit', opts: lim([[0, 'none'], 1, 2, 3, 5, 7, 10]), when: ctfOn },
+  { k: 'redBase', label: 'red base', opts: worldOpts, when: ctfOn },
+  { k: 'blueBase', label: 'blue base', opts: worldOpts, when: ctfOn },
+  { k: 'friendlyFire', label: 'friendly fire', check: true, when: teamsOn },
+  { k: 'timeLimit', label: 'time limit', opts: lim([[0, 'none'], 2, 5, 10, 15, 20, 30]).map(([v, t]) => [v, v ? `${t} min` : t]) },
+  { k: 'world', label: 'start world', opts: [['random', 'random'], ...worldOpts], when: (s) => !ctfOn(s) },
   { k: 'bots', label: 'bots', check: true },
   { k: 'botCount', label: 'bots per occupied world', opts: [1, 2, 3, 4, 5, 6].map((n) => [n, n]) },
   { k: 'botSkill', label: 'bot skill', opts: SKILLS.map((s, i) => [i + 1, `${i + 1} · ${s}`]) },
@@ -40,6 +49,10 @@ export function initLobby(ctx) {
     const el = $(`ls-${f.k}`);
     el.onchange = () => G.net({ t: 'settings', s: { [f.k]: f.check ? el.checked : el.value } });
   }
+  $('lb-team').addEventListener('click', (e) => {
+    const t = e.target.closest('button')?.dataset.team;
+    if (t) G.net({ t: 'team', team: t });
+  });
   $('ready').onclick = () => G.net({ t: 'ready', on: !me()?.ready });
   $('lb-start').onclick = () => G.net({ t: 'start' });
   $('sitout').onchange = () => G.net({ t: 'sitout', on: $('sitout').checked });
@@ -102,18 +115,28 @@ function render() {
   $('lobby').classList.toggle('inmatch', inMatch);
   $('lobby').classList.toggle('host', host);
 
-  // players
+  // players (team modes: each one's side, or their pick before the match)
+  const teams = teamsOn(M.settings);
+  const side = (c) => {
+    const t = inMatch ? c.team : c.pick;
+    return teams && t ? `<span class="tm" style="--tc:${TEAM[t]?.color || 'var(--dim)'}">${TEAM[t]?.name || 'auto'}</span>` : '';
+  };
   $('lb-players').innerHTML = M.clients.map((c) => `<div class="lp${c.id === mine?.id ? ' me' : ''}">
-    <span class="crown" title="host">${c.id === M.host ? '♛' : ''}</span>${name(c)}
+    <span class="crown" title="host">${c.id === M.host ? '♛' : ''}</span>${name(c)}${side(c)}
     <span class="st">${inMatch ? ({ player: 'playing', spec: 'watching', lobby: 'waiting' })[c.role] : c.sitOut ? 'sitting out' : c.ready ? '<i class="tick">✓</i>' : '<i class="no">not ready</i>'}</span></div>`).join('');
   const taken = new Set(M.clients.filter((c) => c.id !== mine?.id).map((c) => c.color));
   $('lb-colors').innerHTML = M.colors.map((c) => `<button class="sw${c === mine?.color ? ' on' : ''}" style="background:${esc(c)}" data-c="${esc(c)}" ${taken.has(c) ? 'disabled title="taken"' : ''}></button>`).join('');
   for (const b of $('lb-colors').children) b.onclick = () => G.net({ t: 'color', c: b.dataset.c });
+  const pick = mine?.pick || 'auto';
+  $('lb-team').hidden = !teams;
+  $('lb-team').innerHTML = teams ? `<span>team</span>${['red', 'auto', 'blue'].map((t) =>
+    `<button data-team="${t}" class="${pick === t ? 'on' : ''}" style="--tc:${TEAM[t]?.color || '#fff4dc'}" ${inMatch ? 'disabled' : ''}>${TEAM[t]?.name || 'Auto'}</button>`).join('')}<small>${inMatch ? '' : 'auto joins the smaller side; bots fill in'}</small>` : '';
 
   // settings
   const s = M.settings;
   for (const f of FIELDS) {
     const el = $(`ls-${f.k}`);
+    el.parentElement.style.display = !f.when || f.when(s) ? '' : 'none';
     if (f.check) el.checked = !!s[f.k];
     else {
       if (![...el.options].some((o) => o.value === String(s[f.k]))) el.add(new Option(f.k === 'timeLimit' ? `${s[f.k]} min` : String(s[f.k]), s[f.k]));
@@ -128,7 +151,8 @@ function render() {
   $('lb-blurb').textContent = r.blurb || '';
   $('lb-hostnote').textContent = host ? (inMatch ? '(next match)' : '(you are host)') : `(host: ${M.clients.find((c) => c.id === M.host)?.name || '—'})`;
 
-  $('lb-worldnote').textContent = inMatch ? 'click a world to join the match there' : s.world === 'random' ? 'start world: random' : host ? 'click a world to start there' : '';
+  $('lb-worldnote').textContent = ctfOn(s) ? `CTF: red spawns and keeps its flag in ${WORLDS[s.redBase]?.name}, blue in ${WORLDS[s.blueBase]?.name}`
+    : inMatch ? 'click a world to join the match there' : s.world === 'random' ? 'start world: random' : host ? 'click a world to start there' : '';
 
   // actions
   const going = M.clients.filter((c) => !c.sitOut), waiting = going.filter((c) => !c.ready).length;
@@ -152,14 +176,19 @@ function render() {
 
 function boardHTML(rows, host) {
   rows = [...rows].sort((a, b) => b.score - a.score || a.deaths - b.deaths);
-  return `<table><tr><th>player</th><th>world</th><th>K</th><th>D</th><th>score</th>${host ? '<th></th>' : ''}</tr>${rows.map((r) =>
-    `<tr${r.id === G.myId() ? ' class="me"' : ''}><td>${name(r)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${esc(WORLDS[r.w]?.name || '')}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.score}</td>${host ? `<td>${r.bot ? `<button class="kick" data-kick="${r.id}" title="kick bot">✕</button>` : ''}</td>` : ''}</tr>`).join('')}</table>`;
+  const row = (r) => `<tr${r.id === G.myId() ? ' class="me"' : ''}><td>${name(r)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${esc(WORLDS[r.w]?.name || '')}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.score}</td>${host ? `<td>${r.bot ? `<button class="kick" data-kick="${r.id}" title="kick bot">✕</button>` : ''}</td>` : ''}</tr>`;
+  const head = `<tr><th>player</th><th>world</th><th>K</th><th>D</th><th>score</th>${host ? '<th></th>' : ''}</tr>`;
+  if (!teamsOn(M.settings)) return `<table>${head}${rows.map(row).join('')}</table>`;
+  return `<table>${head}${TEAMS.map((t) => `<tr class="grp" style="--tc:${TEAM[t].color}"><td colspan="4">${TEAM[t].name} team</td><td>${M.teamScore?.[t] ?? 0}</td>${host ? '<td></td>' : ''}</tr>${rows.filter((r) => r.team === t).map(row).join('')}`).join('')}</table>`;
 }
 
 function matchLine() {
   const s = M.settings, r = rulesOf(s), t = M.phase === 'live' && Number.isFinite(M.until) && s.timeLimit ? ` · ${clock(left())} left` : '';
-  const lim = [s.fragLimit && `${s.fragLimit} frags`, s.timeLimit && `${s.timeLimit} min`].filter(Boolean).join(' / ');
-  return `<b>${M.phase === 'countdown' ? 'Match starting' : M.phase === 'intermission' ? 'Intermission' : 'Match in progress'}</b> — ${esc(r.name)} · ${esc(WORLDS[M.world]?.name || '')} · ${lim || 'no limit'}${t}`;
+  const goal = ctfOn(s) ? s.capLimit && `${s.capLimit} captures` : teamsOn(s) ? s.teamFragLimit && `${s.teamFragLimit} team frags` : s.fragLimit && `${s.fragLimit} frags`;
+  const lim = [goal, s.timeLimit && `${s.timeLimit} min`].filter(Boolean).join(' / ');
+  const where = ctfOn(s) ? `red ${esc(WORLDS[s.redBase]?.name || '')} / blue ${esc(WORLDS[s.blueBase]?.name || '')}` : esc(WORLDS[M.world]?.name || '');
+  const score = teamsOn(s) && M.teamScore ? ` · <span style="color:${TEAM.red.color}">${M.teamScore.red}</span>–<span style="color:${TEAM.blue.color}">${M.teamScore.blue}</span>` : '';
+  return `<b>${M.phase === 'countdown' ? 'Match starting' : M.phase === 'intermission' ? 'Intermission' : 'Match in progress'}</b> — ${esc(r.name)} · ${where} · ${lim || 'no limit'}${score}${t}`;
 }
 
 // the clock in the menu banner and on the intermission screen
@@ -180,21 +209,38 @@ function showResults() {
   const pod = [rows[1], rows[0], rows[2]].map((r, i) => r ? `<div class="pod p${[2, 1, 3][i]}"><div class="pn">${name(r)}</div><div class="ps">${r.score}</div><div class="pb">${[2, 1, 3][i]}</div></div>` : '<div class="pod"></div>').join('');
   const used = ARSENAL_ORDER.filter((k) => rows.some((r) => r.acc[k]?.[1]));
   const acc = (r, k) => { const a = r.acc[k]; return a?.[1] ? `${Math.round((100 * a[0]) / a[1])}%<small>${a[0]}/${a[1]}</small>` : '—'; };
-  $('inter-title').textContent = rows[0] ? `${rows[0].name} wins${R.why === 'time' ? ' on time' : ''}` : 'Match over';
-  $('inter-title').style.color = rows[0]?.color || '';
+  if (R.teams) {
+    const w = R.win, o = w === 'red' ? 'blue' : 'red';
+    $('inter-title').textContent = w ? `${TEAM[w].name} team wins ${R.teams[w]}–${R.teams[o]}${R.why === 'time' ? ' on time' : ''}` : `Draw ${R.teams.red}–${R.teams.blue}`;
+    $('inter-title').style.color = w ? TEAM[w].color : '';
+  } else {
+    $('inter-title').textContent = rows[0] ? `${rows[0].name} wins${R.why === 'time' ? ' on time' : ''}` : 'Match over';
+    $('inter-title').style.color = rows[0]?.color || '';
+  }
   $('inter-pod').innerHTML = pod;
-  $('inter-table').innerHTML = `<table><tr><th>#</th><th>player</th><th>score</th><th>K</th><th>D</th><th>best spree</th>${used.map((k) => `<th title="${esc(ARSENAL[k].name)} accuracy">${k.toUpperCase()}</th>`).join('')}</tr>${rows.map((r, i) =>
-    `<tr${r.id === G.myId() ? ' class="me"' : ''}><td>${i + 1}</td><td>${name(r)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${r.score}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.best}</td>${used.map((k) => `<td>${acc(r, k)}</td>`).join('')}</tr>`).join('')}</table>`;
+  const caps = R.mode === 'ctf';
+  const head = `<tr><th>#</th><th>player</th><th>score</th>${caps ? '<th>caps</th>' : ''}<th>K</th><th>D</th><th>best spree</th>${used.map((k) => `<th title="${esc(ARSENAL[k].name)} accuracy">${k.toUpperCase()}</th>`).join('')}</tr>`;
+  const row = (r, i) => `<tr${r.id === G.myId() ? ' class="me"' : ''}><td>${i + 1}</td><td>${name(r)}${r.bot ? ' <small>bot</small>' : ''}</td><td>${r.score}</td>${caps ? `<td>${r.caps || 0}</td>` : ''}<td>${r.kills}</td><td>${r.deaths}</td><td>${r.best}</td>${used.map((k) => `<td>${acc(r, k)}</td>`).join('')}</tr>`;
+  const cols = 6 + (caps ? 1 : 0) + used.length;
+  $('inter-table').innerHTML = R.teams
+    ? `<table>${head}${TEAMS.map((t) => `<tr class="grp" style="--tc:${TEAM[t].color}"><td colspan="${cols}">${TEAM[t].name} team · ${R.teams[t]}</td></tr>${rows.filter((r) => r.team === t).map(row).join('')}`).join('')}</table>`
+    : `<table>${head}${rows.map(row).join('')}</table>`;
   tickMenu();
 }
 
 // ---------------------------------------------------------------- in-game HUD
 
 let lastHud = '', lastCd = '';
-// rows: everyone in the match {id, name, color, score}; meId: mine or 0 (spectating)
-export function drawMatchHud(rows, meId) {
+// rows: everyone in the match {id, name, color, score}; meId: mine or 0 (spectating);
+// team: in team modes {tsc: {red, blue}, myTeam, flags: [{t, s, text}] (CTF)}
+export function drawMatchHud(rows, meId, team = null) {
   let html = '';
-  if (M.phase === 'live' || M.phase === 'countdown') {
+  if (team && (M.phase === 'live' || M.phase === 'countdown')) {
+    const s = M.settings, t = M.phase === 'live' && s.timeLimit ? left() : null, goal = ctfOn(s) ? s.capLimit : s.teamFragLimit;
+    const side = (k) => `<span class="ts${team.myTeam === k ? ' mine' : ''}" style="--tc:${TEAM[k].color}">${team.tsc[k]}</span>`;
+    const flags = team.flags ? `<div class="flags">${team.flags.map((f) => `<span class="fs ${f.s}" style="--tc:${TEAM[f.t].color}"><i>⚑</i>${esc(f.text)}</span>`).join('')}</div>` : '';
+    html = `${t !== null ? `<b class="${t < 10500 ? 'low' : ''}">${clock(t)}</b>` : ''}<div class="teams">${side('red')}<small>${goal ? `to ${goal}` : ''}</small>${side('blue')}</div>${flags}`;
+  } else if (M.phase === 'live' || M.phase === 'countdown') {
     const s = M.settings, t = M.phase === 'live' && s.timeLimit ? left() : null;
     const sorted = [...rows].sort((a, b) => b.score - a.score);
     const top = sorted[0], mine = rows.find((r) => r.id === meId);

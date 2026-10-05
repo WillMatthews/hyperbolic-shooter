@@ -70,6 +70,17 @@ export const MAX_DMG = { ...Object.fromEntries(Object.entries(ARSENAL).map(([k, 
 export const RING = ['E', 'H7', 'H', 'H4', 'S1', 'S'];
 export const PORTAL = { w: 0.3, h: 0.62 }; // half-width, height
 
+// Portal slot in world `from` that leads round the ring towards world `to`
+// (the shorter way), and how many portals away `to` is.
+export function slotToward(from, to) {
+  const n = RING.length, f = (RING.indexOf(to) - RING.indexOf(from) + n) % n;
+  return f <= n - f ? 0 : 1;
+}
+export const ringDist = (a, b) => {
+  const n = RING.length, f = (RING.indexOf(b) - RING.indexOf(a) + n) % n;
+  return Math.min(f, n - f);
+};
+
 // Deterministic per-world layout: portal frames, item sites, jump pads, spawns.
 // portal.slot 0 leads to the next world in RING (arriving at its slot 1), and vice versa.
 // pickups: every item site, {id, tile, M, kind} (kind is an ITEMS key).
@@ -119,11 +130,12 @@ export function layout(world, tiling) {
   }
   placeItems(sp, world, tiling, i, pickups, padSites, new Set([...used, ...pads.map((p) => p.idx)]), new Set([...portals.map((p) => p.tile), ...pads.map((p) => p.idx), ...busy]));
   const padTiles = new Set(pads.map((p) => p.idx));
-  const spawns = tiling.tiles.filter((t, idx) => !t.tower && !portals.some((p) => p.tile === idx) && !padTiles.has(idx) && !busy.has(idx));
+  const flag = flagSite(sp, world, tiling, portals, pickups, padSites, busy);
+  const spawns = tiling.tiles.filter((t, idx) => !t.tower && !portals.some((p) => p.tile === idx) && !padTiles.has(idx) && !busy.has(idx) && idx !== flag.tile);
   // keep spawns off item tiles where the world is big enough to
   const itemTiles = new Set(pickups.map((s) => s.tile));
   const clear = spawns.filter((t) => !itemTiles.has(tiling.tiles.indexOf(t)));
-  const L = { portals, pickups, spawns: clear.length >= 6 ? clear : spawns, pads: padSites };
+  const L = { portals, pickups, spawns: clear.length >= 6 ? clear : spawns, pads: padSites, flag };
   if (marks) Object.assign(L, { decor: marks.decor, labels: marks.labels, garden: marks });
   L.props = makeProps(sp, world, tiling, L, marks?.props);
   attachProps(sp, tiling, L.props, world.scale);
@@ -198,6 +210,7 @@ function makeProps(sp, world, tiling, L, fixed = []) {
   T.tiles.forEach((t) => keep(pos(t.M), t.tower ? 0.3 : 0.24, t.tower ? 0 : 1)); // spawn points, centre items, towers
   if (T.pillars) for (const c of T.corners) keep(pos(c), 0.09);      // pillars
   for (const s of L.pickups) keep(pos(s.M), 0.22, 2);
+  keep(pos(L.flag.M), 0.3); // the CTF flag stand: nothing over or next to it
   const pz = tiny ? 0.6 : 0.9;
   for (const p of L.portals) for (let z = -pz; z <= pz + 0.01; z += 0.3) keep(at(p.P, 0, z), tiny ? 0.38 : 0.42);
   for (const p of L.pads) {
@@ -342,6 +355,40 @@ function placeItems(sp, world, tiling, ringIdx, pickups, pads, taken, blocked) {
   }
 }
 const ITEM_OFF = 0.38; // player units from a tile centre for items sharing a tile
+
+// The CTF flag stand (every world has one; the lobby picks which two are
+// bases): the free tile (no spawn, portal, pad or item) in the inner rings
+// farthest from the portals, facing the centre. A world with no free tile
+// (the spherical ones) gets an offset site like shared items, away from items,
+// pads and portal approaches; landmark tiles (marks) are never used.
+// {tile (-1 for an offset site), M}
+function flagSite(sp, world, tiling, portals, pickups, pads, marks = new Set()) {
+  const sc = world.scale, busy = new Set([0, ...portals.map((p) => p.tile), ...pickups.map((s) => s.tile), ...pads.map((p) => p.tile), ...marks]);
+  const fromPortals = (M) => Math.min(...portals.map((p) => sp.dist(pos(p.P), pos(M)))) / sc;
+  const facing = (M) => {
+    const q = sp.apply(sp.inv(M), ORIGIN);
+    return Math.hypot(q[0], q[2]) < 1e-9 ? M : sp.planeFix(mul(M, sp.rot(0, 2, Math.atan2(q[0], -q[2]))));
+  };
+  const free = tiling.tiles.map((t, idx) => ({ t, idx })).filter(({ t, idx }) => !t.tower && !busy.has(idx));
+  const inner = free.filter(({ t }) => t.depth >= 2 && t.depth <= 3);
+  const pool = inner.length ? inner : free;
+  if (pool.length) {
+    const best = pool.reduce((a, b) => (fromPortals(b.t.M) > fromPortals(a.t.M) + 1e-9 ? b : a));
+    return { tile: best.idx, M: facing(best.t.M) };
+  }
+  const V = tiling.localVerts, p = tiling.p, off = ITEM_OFF * sc, sites = [];
+  for (const { t, idx } of tiling.tiles.map((t, idx) => ({ t, idx }))) {
+    if (t.tower || marks.has(idx) || portals.some((q) => q.tile === idx)) continue;
+    for (let k = 0; k < p; k++) {
+      const m = V[k].map((x, r) => x + V[(k + 1) % p][r]);
+      sites.push(sp.planeFix(mul(mul(t.M, sp.rot(0, 2, Math.atan2(m[0], -m[2]))), sp.trans(2, -off))));
+    }
+  }
+  const clear = (M) => [...pickups, ...pads].every((s) => sp.dist(pos(s.M), pos(M)) / sc > 0.32) && fromPortals(M) > 0.7;
+  const ok = sites.filter(clear);
+  const best = (ok.length ? ok : sites).reduce((a, b) => (fromPortals(b) > fromPortals(a) + 1e-9 ? b : a));
+  return { tile: -1, M: best };
+}
 
 // Quake 3 items. Respawn in s; amounts follow Q3 (weapon pickups top ammo up
 // to their amount, or +1 if you already have more; ammo boxes add).

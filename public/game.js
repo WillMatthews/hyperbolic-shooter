@@ -1,5 +1,5 @@
 import { WORLDS, ORIGIN, solidAt, mul, pos, fmtK } from './geom.js';
-import { ARSENAL, ITEMS, newKit, useful, propSig, bodyY } from './shared.js';
+import { ARSENAL, ITEMS, newKit, useful, propSig, bodyY, slotToward, ringDist } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen, R } from './render.js';
 import { postBegin, postEnd, postInfo } from './post.js';
 import { clearFx, gibs } from './fx.js';
@@ -15,7 +15,7 @@ import { initCrosshair } from './crosshair.js';
 import * as netgraph from './netgraph.js';
 import * as lobby from './lobby.js';
 import { initSpectate, resetSpectate, updateSpectate, spectateCamera, cycle as specCycle, toggleFree, S as spec, hiddenId, label as specLabel, target as specTarget } from './spectate.js';
-import { applyRules, rulesOf, INF_AMMO } from './modes.js';
+import { applyRules, rulesOf, INF_AMMO, TEAM, enemyOf, teamsOn, baseOf } from './modes.js';
 import { initAnnouncer, onAnnounce, setAnnouncer, joined, announcerDebug } from './announcer.js';
 import { pmove, applyKnock, speedQu, eyeHeight, STYLES } from './movement.js';
 import { createClock, sample, trim, lean, r6 } from './netcode.js';
@@ -50,6 +50,16 @@ let localHitT = 0;                          // last local hit marker (dedupes th
 const clock = createClock();                // server clock estimate; remotes render at clock.renderTime()
 let hurtT = 0;                              // throttles feedback for server-resolved damage
 let askT = 0;                               // when I last asked the server for a respawn point
+let myTeam = null;                          // team modes: 'red' | 'blue'
+let flags = null, flagT = 0;                // CTF: the snapshot's flags [{t, s, w, c?, m?, r?, F?}], when they came
+let teamScore = null;                       // team modes: [red, blue]
+
+const teamMode = () => lobby.M.phase !== 'lobby' && teamsOn(lobby.M.settings);
+// the colour a player shows: their team's in team modes, else their own
+const shownColor = (team, color) => (team && teamMode() ? TEAM[team].color : color);
+const myRGB = () => (myTeam && teamMode() ? TEAM[myTeam].rgb : hexRGB(myColor));
+// a teammate's shots can't hurt me (and mine can't hurt them) with friendly fire off
+const immune = (id) => { const r = remotes.get(id); return !!(myTeam && r?.team === myTeam && teamMode() && !lobby.M.settings.friendlyFire); };
 
 
 function enterWorld(key, M) {
@@ -89,7 +99,7 @@ const frameOf = (m) => m && view.sp.planeFix(Float64Array.from(m));
 
 // Killed: freeze, explode, and hand the camera to the death cam for DEATH_T.
 function die(msg) {
-  explode(me.w, me.M, hexRGB(myColor), me.y);
+  explode(me.w, me.M, myRGB(), me.y);
   flash(1);
   sfx('die');
   me.dead = true; me.deadT = DEATH_T; firing = false;
@@ -102,7 +112,7 @@ function die(msg) {
 // Report damage to myself (victims self-report). from: world point it came
 // from, used when the attacker isn't standing in my world (or for splash).
 function takeHit(msg, from, amount = 0.6) {
-  if (me.dead || protT > 0) return false;
+  if (me.dead || protT > 0 || immune(msg.by)) return false;
   if (TUT.on) tut.tutDamage(me, msg.dmg);
   net(msg);
   hurt(msg.by, msg.wep, amount, from);
@@ -192,7 +202,9 @@ function onMsg(msg) {
       break;
     }
     case 'spawn':
-      if (msg.re) { if (me?.dead && !me.spec && msg.w === me.w) respawn(frameOf(msg.m)); break; }
+      // a respawn may be in another world (CTF: back at the base)
+      if (msg.re) { if (me?.dead && !me.spec) { if (msg.w !== me.w) enterWorld(msg.w); respawn(frameOf(msg.m)); } break; }
+      myTeam = msg.team || null;
       applyRules(msg.settings);
       play(msg.w, msg.m);
       break;
@@ -209,17 +221,24 @@ function onMsg(msg) {
       netgraph.snap();
       const seen = new Set();
       for (const p of msg.p) {
-        if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.kills = p.kills || 0; me.deaths = p.deaths; continue; }
+        if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.kills = p.kills || 0; me.deaths = p.deaths; myTeam = p.tm || null; continue; }
         seen.add(p.id);
         let r = remotes.get(p.id);
         if (!r) remotes.set(p.id, (r = { buf: [], M: null, w: null, dead: false }));
-        Object.assign(r, { name: p.name, color: p.color, rgb: hexRGB(p.color), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, wep: p.wep });
+        const team = p.tm || null;
+        // team modes: the body in the team's colour, a headband in the player's own
+        if (r.color !== p.color || r.team !== team || !r.rgb) { r.rgb = hexRGB(team ? TEAM[team].color : p.color); r.accent = team ? hexRGB(p.color) : null; }
+        Object.assign(r, { name: p.name, color: p.color, team, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, wep: p.wep });
         if (r.buf.length && r.buf.at(-1).ts >= msg.ts) r.buf.length = 0;
         const g = geoOf(p.w);
         r.buf.push({ ts: msg.ts, m: g && p.m ? g.sp.planeFix(Float64Array.from(p.m)) : null, y: +p.y || 0, pitch: +p.pitch || 0, w: p.w, dead: !!p.dead, crouch: p.c === 1 });
         if (!r.w) interpolate(r, msg.ts);
       }
       for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
+      teamScore = msg.tsc || null;
+      flags = msg.fg || null;
+      flagT = performance.now();
+      if (flags) for (const f of flags) if (f.m) f.F = getWorld(f.w).sp.planeFix(Float64Array.from(f.m)); // where it was dropped
       syncBarrels(msg.bd || {});
       const had = pickups[me.w];
       pickups = msg.k || {};
@@ -524,11 +543,34 @@ function renderWorld(v, V, sign, clip = null) {
   const m = v.meshes, sp = v.sp, sc = v.W.scale;
   const hide = (me.spec || me.dead) && hiddenId();
   for (const [id, r] of remotes)
-    if (r.M && r.w === v.key && !r.dead && id !== hide) { const [F, tint, glow] = avatarPose(v, r); v.drawAvatar(F, tint, { crouch: r.crouch, glow }); }
-  if (sign < 0 && v === view && !clip && !me.dead && !me.spec) v.drawAvatar(mul(me.M, sp.trans(1, me.y)), hexRGB(myColor), { crouch: me.crouch });
+    if (r.M && r.w === v.key && !r.dead && id !== hide) { const [F, tint, glow] = avatarPose(v, r); v.drawAvatar(F, tint, { crouch: r.crouch, glow, accent: r.accent }); }
+  const self = sign < 0 && v === view && !clip && !me.dead && !me.spec; // the long way round: my own back
+  if (self) v.drawAvatar(mul(me.M, sp.trans(1, me.y)), myRGB(), { crouch: me.crouch, accent: myTeam && teamMode() ? hexRGB(myColor) : null });
+  if (flags) drawFlags(v, self);
   v.drawPickups(pickups[v.key], performance.now() / 1000, itemGun);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   drawWeaponFx(v);
+}
+
+// CTF: stands in base worlds, flags at home, dropped (with a beacon) or on
+// their carrier's back (beacon too, so a carrier shows from afar). My own
+// carried flag only shows the long way round, like my avatar.
+const standOf = (team) => { const b = baseOf(lobby.M.settings, team); return b && getWorld(b).L.flag.M; };
+function drawFlags(v, self) {
+  const t = performance.now() / 1000, sp = v.sp, sc = v.W.scale;
+  for (const f of flags) {
+    const rgb = TEAM[f.t].rgb;
+    if (baseOf(lobby.M.settings, f.t) === v.key) v.drawStand(standOf(f.t), rgb, t);
+    if (f.w !== v.key) continue;
+    if (f.s === 'home') v.drawFlag(standOf(f.t), rgb, t);
+    else if (f.s === 'dropped') { if (f.F) v.drawFlag(f.F, rgb, t, true); }
+    else {
+      const mine = f.c === myId, r = mine ? me : remotes.get(f.c);
+      if (!r?.M || r.dead || (mine ? !self : r.w !== v.key)) continue;
+      // on the back, leaning back a little
+      v.drawFlag(mul(mul(mul(r.M, sp.trans(1, r.y)), sp.trans(2, 0.075 * sc)), sp.rot(1, 2, -0.22)), rgb, t, true);
+    }
+  }
 }
 
 let V = null, postSamples = 0; // 0: FXAA in the composite, 4: MSAA + resolve, -1: no post (hypo.postSamples)
@@ -659,20 +701,81 @@ function drawMinimap() {
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
   for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) { const q = toS(pos(s.M)); if (q) hud.itemIcon(mm, q, s.kind); }
   for (const p of view.L.pads) dot(pos(p.M), '#ff9a30', 3);
-  for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
+  for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), shownColor(r.team, r.color), 4);
+  if (flags) minimapFlags(toS, dot);
   mm.restore();
-  mm.fillStyle = myColor;
+  mm.fillStyle = shownColor(myTeam, myColor);
   mm.beginPath();
   mm.moveTo(S / 2, S / 2 - 7); mm.lineTo(S / 2 - 5, S / 2 + 5); mm.lineTo(S / 2 + 5, S / 2 + 5);
   mm.fill();
 }
 
+// CTF on the minimap: stands as rings, each flag as a pulsing pennant
+function minimapFlags(toS, dot) {
+  const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 150);
+  for (const f of flags) {
+    const col = TEAM[f.t].color, base = baseOf(lobby.M.settings, f.t);
+    if (base === me.w) {
+      const s = toS(pos(standOf(f.t)));
+      if (s) { mm.strokeStyle = col; mm.lineWidth = 2; mm.beginPath(); mm.arc(s[0], s[1], 6, 0, 7); mm.stroke(); }
+    }
+    if (f.w !== me.w) continue;
+    const r = f.s === 'carried' ? (f.c === myId ? me : remotes.get(f.c)) : null;
+    const p = f.s === 'home' ? pos(standOf(f.t)) : f.s === 'dropped' ? f.F && pos(f.F) : r?.M && pos(r.M);
+    const s = p && toS(p);
+    if (!s) continue;
+    mm.globalAlpha = f.s === 'home' ? 1 : pulse;
+    mm.fillStyle = col; mm.strokeStyle = '#000a'; mm.lineWidth = 1;
+    mm.beginPath(); mm.moveTo(s[0] - 1, s[1] + 5); mm.lineTo(s[0] - 1, s[1] - 9); mm.lineTo(s[0] + 8, s[1] - 5.5); mm.lineTo(s[0] + 1, s[1] - 2); mm.lineTo(s[0] + 1, s[1] + 5); mm.closePath();
+    mm.fill(); mm.stroke();
+    if (f.s !== 'home') { mm.beginPath(); mm.arc(s[0], s[1], 9 + 3 * pulse, 0, 7); mm.strokeStyle = col; mm.stroke(); }
+    mm.globalAlpha = 1;
+  }
+}
+
+// CTF compass: my objective as {w, p, what, col}: carrying → my stand (or my
+// flag if it's away), my flag away → it (return it, or hunt its carrier), a
+// teammate carrying → escort them, else the enemy flag.
+function objective() {
+  if (!flags || !myTeam || me.spec || me.dead) return null;
+  const mine = flags.find((f) => f.t === myTeam), theirs = flags.find((f) => f.t === enemyOf(myTeam));
+  if (!mine || !theirs) return null;
+  const at = (f) => {
+    if (f.s === 'home') { const b = baseOf(lobby.M.settings, f.t); return { w: b, p: pos(standOf(f.t)) }; }
+    if (f.s === 'dropped') return { w: f.w, p: f.F && pos(f.F) };
+    const r = remotes.get(f.c);
+    return r?.M && !r.dead ? { w: r.w, p: pos(r.M) } : { w: f.w, p: null };
+  };
+  const col = (t) => TEAM[t].color;
+  if (theirs.c === myId) return mine.s === 'home' ? { ...at({ s: 'home', t: myTeam }), what: 'TAKE IT HOME', col: col(myTeam) } : { ...at(mine), what: 'YOUR FLAG IS AWAY', col: col(myTeam) };
+  if (mine.s === 'dropped') return { ...at(mine), what: 'RETURN YOUR FLAG', col: col(myTeam) };
+  if (mine.s === 'carried') return { ...at(mine), what: 'KILL THE CARRIER', col: col(myTeam) };
+  if (theirs.s === 'carried') return { ...at(theirs), what: 'ESCORT THE CARRIER', col: col(theirs.t) };
+  return { ...at(theirs), what: theirs.s === 'dropped' ? 'ENEMY FLAG (DROPPED)' : 'ENEMY FLAG', col: col(theirs.t) };
+}
+// ...as a bearing on screen: in another world, the portal that leads that way round the ring
+function compass() {
+  const g = objective();
+  if (!g) return null;
+  const sp = view.sp, sc = view.W.scale;
+  let p = g.p, via = '';
+  if (g.w !== me.w) {
+    const portal = view.L.portals[slotToward(me.w, g.w)], n = ringDist(me.w, g.w);
+    p = pos(portal.P);
+    via = `via the portal to ${getWorld(portal.dest).W.name}${n > 1 ? ` (${n} worlds away)` : ''}`;
+  }
+  if (!p) return { what: g.what, col: g.col, sub: 'in transit…', yaw: null };
+  const q = sp.apply(sp.inv(me.M), p), d = sp.dist(pos(me.M), p) / sc;
+  return { what: g.what, col: g.col, yaw: Math.atan2(q[0], -q[2]), sub: via || `${d.toFixed(1)} units`, d };
+}
+
 // Floating HTML labels: call tag() per label each frame, then flushTags().
 // Labels behind scenery are hidden (hud.labelHidden samples the sight line).
+// always: shown through scenery (teammates, flag carriers)
 let tagN = 0, tagC = null;
-function tag(p, text, color, key = text) {
+function tag(p, text, color, key = text, always = false) {
   const s = toScreen(p);
-  if (!s || hud.labelHidden(key, view, tagC, p)) return;
+  if (!s || (!always && hud.labelHidden(key, view, tagC, p))) return;
   const box = $('tags');
   if (box.children.length <= tagN) { const d = document.createElement('div'); d.className = 'tag hud'; box.append(d); }
   const el = box.children[tagN++];
@@ -700,11 +803,14 @@ function drawHUD(C) {
   hudDt = 0;
 
   tagC = C;
+  const teams = teamMode();
   for (const [id, r] of remotes) {
     if (!r.M || r.w !== me.w || r.dead) continue;
-    const p = sp.apply(mul(V, r.M), sp.fermi(0, 0.4 * sc + r.y, 0));
-    if (sp.dist(p, ORIGIN) > Math.min(view.W.cull * 0.7, 7 * sc)) continue;
-    tag(p, `${r.name} ${'▮'.repeat(Math.max(0, Math.ceil(r.hp / 25)))}`, r.color, `p${id}`);
+    // teammates' tags always show, in the team colour; enemies' only in sight; a flag carrier's always
+    const mate = teams && myTeam && r.team === myTeam, carrier = flags?.some((f) => f.c === id);
+    const p = sp.apply(mul(V, r.M), sp.fermi(0, (carrier ? 0.72 : 0.4) * sc + r.y, 0));
+    if (sp.dist(p, ORIGIN) > (mate || carrier ? view.W.cull * 0.95 : Math.min(view.W.cull * 0.7, 7 * sc))) continue;
+    tag(p, `${carrier ? '⚑ ' : ''}${r.name} ${'▮'.repeat(Math.max(0, Math.ceil(r.hp / 25)))}`, shownColor(r.team, r.color), `p${id}`, mate || carrier);
   }
   portalTags(view, V, tag);
   // floating signs: the showcase's landmarks, the tutorial's stations
@@ -712,15 +818,24 @@ function drawHUD(C) {
   for (const l of tut.tutLabels(view.key)) sign(sp, sc, l.p, l.range, l.text, l.css, l.key);
   flushTags();
 
-  const mine = me.spec ? [] : [{ id: myId, name: myName, color: myColor, score: me.score, kills: me.kills, deaths: me.deaths, w: me.w, me: true }];
+  const mine = me.spec ? [] : [{ id: myId, name: myName, color: myColor, score: me.score, kills: me.kills, deaths: me.deaths, w: me.w, me: true, team: myTeam }];
   const show = keys.has('Tab') || (!TUT.on && lobby.M.phase === 'countdown');
-  hud.drawScores(show, show ? [...mine, ...[...remotes.values()].filter((r) => !r.dummy)] : []);
-  if (!TUT.on) lobby.drawMatchHud([...mine, ...[...remotes].map(([id, r]) => ({ id, name: r.name, color: r.color, score: r.score }))], me.spec ? 0 : myId);
+  const tsc = teams && teamScore ? { red: teamScore[0], blue: teamScore[1] } : null;
+  hud.drawScores(show, show ? [...mine, ...[...remotes.values()].filter((r) => !r.dummy)] : [], tsc);
+  hud.setCompass(TUT.on ? null : compass());
+  if (!TUT.on) lobby.drawMatchHud([...mine, ...[...remotes].map(([id, r]) => ({ id, name: r.name, color: shownColor(r.team, r.color), score: r.score }))], me.spec ? 0 : myId,
+    tsc && { tsc, myTeam, flags: flags && flags.map((f) => flagStatus(f)) });
   const sl = me.spec || (me.dead && me.deadT <= 0) ? specLabel(!me.spec) : '';
   if (sl !== specHtml) { specHtml = sl; $('spectating').innerHTML = sl && `${sl}${me.spec ? '<small>click / Space next player · V free-fly · F eye / chase · Esc menu</small>' : ''}`; }
   $('clickhint').style.display = playing && document.pointerLockElement !== canvas ? 'block' : 'none';
 }
 let specHtml = '';
+// a flag's line in the HUD: home / taken by X / dropped (returns in n s)
+function flagStatus(f) {
+  const r = f.c === myId ? { name: 'YOU' } : remotes.get(f.c);
+  const text = f.s === 'home' ? 'home' : f.s === 'carried' ? `taken by ${r?.name ?? '?'}` : `dropped · back in ${Math.max(0, Math.ceil((f.r - (performance.now() - flagT)) / 1000))}s`;
+  return { t: f.t, s: f.s, text, w: f.w };
+}
 // a world-space sign (point p) within range player units of the camera
 function sign(sp, sc, p, range, text, color, key) {
   const q = sp.apply(V, p);
@@ -763,7 +878,7 @@ function spectate() {
 }
 // Back to the lobby screen: drop the world.
 function leaveGame() {
-  me = null; view = null;
+  me = null; view = null; flags = null; teamScore = null; myTeam = null;
   remotes.clear(); bullets = []; clearFx(); death = null;
   playing = false; wantPlay = false; firing = false;
   if (document.pointerLockElement) document.exitPointerLock();
@@ -894,7 +1009,7 @@ else {
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; },
-    remotes, net, camera, centerOf, flash, explode, takeHit, confirmHit,
+    remotes, net, camera, centerOf, flash, explode, takeHit, confirmHit, immune,
     knock: (from, strength) => { if (TUT.on) tut.tutKnock(); applyKnock(view, me, from, strength); },
     serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(),
   });
@@ -909,7 +1024,7 @@ else {
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { lobby: lobby.M, spec, clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+window.hypo = { lobby: lobby.M, spec, clock, get flags() { return flags; }, get myTeam() { return myTeam; }, compass: () => compass(), serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me), ground: !!me.ground, crouch: !!me.crouch, slide: Math.max(0, me.slideT || 0), style: me.style || 'vq3' }),
   flinch, marks, tut: TUT, tutWarp: () => tut.warp(), startTutorial, leaveTutorial,
   knock: (from, strength) => applyKnock(view, me, from, strength),

@@ -3,14 +3,20 @@
 // a smaller line for other people's sprees).
 //
 // Clips: public/sfx/announcer-custom/<key>.(wav|ogg|mp3) if the server lists
-// one (the user's own, gitignored), else the generated public/sfx/announcer/<key>.mp3.
-// Everything is fetched and decoded once audio is unlocked by the first gesture.
+// one (the user's own, gitignored), else the generated public/sfx/announcer/<key>.mp3
+// if the server lists that. Everything is fetched and decoded once audio is
+// unlocked by the first gesture.
+//
+// Team events (team modes: red_leads, blue_flag_taken, red_team_scores, …;
+// `team` in the message) show big for everyone in the team's colour; with no
+// clip for the key they play a generic sting instead.
 //
 // Queue: one clip at a time, highest priority first (multi-kill > spree >
 // first blood > the rest), items older than STALE dropped, and a newer
 // multi-kill or spree from the same person replaces a queued one.
 
-import { onUnlock, decode, voice } from './audio.js';
+import { onUnlock, decode, voice, sfx } from './audio.js';
+import { TEAM } from './modes.js';
 
 const GENERATED = new Set(['dominating', 'double_kill', 'fight', 'first_blood', 'godlike', 'headshot', 'killing_spree', 'lead_lost', 'lead_taken',
   'ludicrous_kill', 'mega_kill', 'monster_kill', 'multi_kill', 'non_euclidean', 'payback', 'rampage', 'round_the_world', 'spree_ended', 'ultra_kill', 'unstoppable', 'wicked_sick']);
@@ -18,7 +24,17 @@ const MULTI = ['double_kill', 'multi_kill', 'mega_kill', 'ultra_kill', 'monster_
 const SPREE = ['killing_spree', 'rampage', 'dominating', 'unstoppable', 'godlike', 'wicked_sick'];
 // match flow (match.js), sent with sys: audio only, ahead of everything; the HUD shows the text
 const SYS = ['prepare', 'cd3', 'cd2', 'cd1', 'cd1min', 'cd30sec', 'cd10', 'cd9', 'cd8', 'cd7', 'cd6', 'cd5', 'cd4', 'winner', 'lost_match', 'last_place'];
-const PRELOAD = [...GENERATED, ...SYS];
+// team modes (match.js, ctf.js): text for everyone; key → [text, sting]
+const TEAMTXT = {
+  red_leads: ['RED TEAM LEADS', 'pad'], blue_leads: ['BLUE TEAM LEADS', 'pad'], teams_tied: ['TEAMS ARE TIED', 'pad'],
+  red_wins: ['RED TEAM WINS!', 'mega'], blue_wins: ['BLUE TEAM WINS!', 'mega'],
+  red_flag_taken: ['RED FLAG TAKEN!', 'armor'], blue_flag_taken: ['BLUE FLAG TAKEN!', 'armor'],
+  red_flag_dropped: ['RED FLAG DROPPED', 'ammo'], blue_flag_dropped: ['BLUE FLAG DROPPED', 'ammo'],
+  red_flag_returned: ['RED FLAG RETURNED', 'health'], blue_flag_returned: ['BLUE FLAG RETURNED', 'health'],
+  red_team_scores: ['RED TEAM SCORES!', 'mega'], blue_team_scores: ['BLUE TEAM SCORES!', 'mega'],
+};
+export const TEAM_KEYS = Object.keys(TEAMTXT);
+const PRELOAD = [...GENERATED, ...SYS, ...TEAM_KEYS];
 const STALE = 2500;  // ms an event may wait in the queue
 const GAP = 120;     // ms between clips
 
@@ -36,13 +52,14 @@ const OTHERS = {
   unstoppable: 'is UNSTOPPABLE', godlike: 'is GODLIKE', wicked_sick: 'is WICKED SICK',
   round_the_world: 'shot ROUND THE WORLD', non_euclidean: 'went NON-EUCLIDEAN',
 };
-const pri = (k) => (MULTI.includes(k) ? 4 : SPREE.includes(k) ? 3 : k === 'first_blood' ? 2 : 1);
+const pri = (k) => (TEAMTXT[k] ? 5 : MULTI.includes(k) ? 4 : SPREE.includes(k) ? 3 : k === 'first_blood' ? 2 : 1);
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
 let enabled = true, myId = () => 0, unlocked = false;
 let custom = null;          // Promise<{key: file}>
+let generated = null;       // Promise<Set<key>> of the generated clips the server has
 const clips = new Map();    // key → Promise<AudioBuffer|null>
 const ready = new Map();    // key → AudioBuffer|null once settled
 const used = new Map();     // key → url actually decoded (debugging)
@@ -64,11 +81,16 @@ async function fetchClip(url) {
   } catch { return null; }
 }
 
+function generatedList() {
+  return (generated ||= fetch('/sfx/announcer/').then((r) => (r.ok ? r.json() : null)).catch(() => null)
+    .then((files) => (Array.isArray(files) ? new Set(files.map((f) => String(f).replace(/\.\w+$/, ''))) : GENERATED)));
+}
+
 // custom clip first, then the generated one
 function clip(key) {
   if (!clips.has(key)) {
-    const p = customList().then(async (c) => {
-      for (const url of [c[key] && `sfx/announcer-custom/${encodeURIComponent(c[key])}`, GENERATED.has(key) && `sfx/announcer/${key}.mp3`]) {
+    const p = Promise.all([customList(), generatedList()]).then(async ([c, gen]) => {
+      for (const url of [c[key] && `sfx/announcer-custom/${encodeURIComponent(c[key])}`, gen.has(key) && `sfx/announcer/${key}.mp3`]) {
         const buf = url && (await fetchClip(url));
         if (buf) { used.set(key, url); return buf; }
       }
@@ -107,6 +129,7 @@ function pump() {
   queue.splice(queue.indexOf(next), 1);
   const buf = ready.get(next.key);
   const shown = show(next);
+  if (!buf && TEAMTXT[next.key]) sfx(TEAMTXT[next.key][1], 0.9); // no clip yet: a sting with the text
   if (!buf && !shown) return pump();
   const dur = voice(buf) ? buf.duration * 1000 : 1100;
   busyUntil = now + dur + GAP;
@@ -115,9 +138,20 @@ function pump() {
 
 // ---------------------------------------------------------------- text
 
-function show({ key, who, mine, silent }) {
+function show({ key, who, mine, silent, team }) {
   if (silent) return false;
+  if (TEAMTXT[key]) {
+    const el = $('announce');
+    el.className = 'hud team';
+    el.style.color = TEAM[team]?.color || '#ffd23d';
+    el.innerHTML = `${esc(TEAMTXT[key][0])}${who?.name ? `<small>${esc(who.name)}</small>` : ''}`;
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = '';
+    return true;
+  }
   if (mine) {
+    $('announce').style.color = '';
     if (!TEXT[key]) return false;
     const el = $('announce');
     el.className = `hud ${MULTI.includes(key) ? 'multi' : SPREE.includes(key) || key === 'first_blood' ? 'spree' : key === 'lead_lost' ? 'bad' : 'gold'}`;
@@ -145,7 +179,7 @@ export function onAnnounce(msg) {
   if (!enabled || typeof msg?.key !== 'string') return;
   if (msg.sys) return push({ key: msg.key, mine: true, silent: true, pri: 6, t: performance.now(), stale: 1500 });
   const mine = (msg.to ?? msg.who?.id) === myId();
-  push({ key: msg.key, who: msg.who, mine, pri: pri(msg.key), t: performance.now(), stale: STALE });
+  push({ key: msg.key, who: msg.who, mine, team: msg.team, pri: pri(msg.key), t: performance.now(), stale: STALE });
 }
 
 // "Prepare… Fight!" when joining a match that is already running

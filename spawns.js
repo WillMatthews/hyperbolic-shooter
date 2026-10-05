@@ -5,6 +5,10 @@
 // that way is open, else the nearest open direction — never a wall within
 // MIN_CLEAR. Collision comes from solidAt/walkable, so any scenery they know
 // about (props included) is respected.
+//
+// Teams: only the other team counts as enemies, and a tile scores better the
+// nearer it is to a living teammate or the team's anchor (its flag stand in
+// CTF), FRIEND_W per player unit, so you come back near your side.
 
 import { ORIGIN, mul, pos, solidAt, walkable } from './public/geom.js';
 import { PLAYER } from './public/shared.js';
@@ -15,6 +19,8 @@ const MIN_CLEAR = 1;   // player units of open space required straight ahead
 const WANT_CLEAR = 1.5; // ...and what counts as "open" when choosing a direction
 const LOOK = 3;        // how far ahead clearance is measured
 const YAWS = 24;       // directions tried when the centre is blocked
+const FAR = 10;        // player units: enemies farther than this all count the same
+const FRIEND_W = 0.5;  // score per player unit nearer a teammate / the anchor
 const angle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 // Does the geodesic a→b pass through scenery? (a normalised linear blend of
@@ -58,25 +64,30 @@ export function faceOpen(W, M) {
   return turned(best.y);
 }
 
-// A spawn frame in world W for player `self` (may be null) among `players`.
-export function pickSpawn(W, players, self) {
-  const { sp, tiling } = W, sc = W.world.scale, eye = PLAYER.eye * sc;
-  const foes = [...players.values()].filter((p) => p !== self && p.w === W.key && !p.dead && p.m)
+// A spawn frame in world W for player `self` (may be null) among `players`;
+// anchor (optional): a world point the player's side gathers round.
+export function pickSpawn(W, players, self, anchor = null) {
+  const { sp, tiling } = W, sc = W.world.scale, eye = PLAYER.eye * sc, team = self?.team;
+  const live = [...players.values()].filter((p) => p !== self && p.w === W.key && !p.dead && p.m);
+  const foes = live.filter((p) => !team || p.team !== team)
     .map((p) => { const f = pos(p.m); return { f, eye: sp.lift(f, (p.y || 0) + eye) }; });
+  const friends = team ? live.filter((p) => p.team === team).map((p) => pos(p.m)) : [];
+  if (anchor) friends.push(anchor);
   const tiles = W.layout.spawns.filter((t) => walkable(sp, tiling, pos(t.M), sc));
   const scored = (tiles.length ? tiles : W.layout.spawns).map((t) => {
     const at = pos(t.M), me = sp.lift(at, eye);
-    let near = Infinity, seen = false;
+    let near = Infinity, seen = false, mate = 0;
     for (const e of foes) {
       const d = sp.dist(at, e.f) / sc;
       near = Math.min(near, d);
       if (d < SEEN_R && !sightBlocked(sp, tiling, e.eye, me, sc)) seen = true;
     }
-    return { t, near: near + Math.random() * 0.05, seen };
+    if (friends.length) mate = Math.min(FAR, ...friends.map((f) => sp.dist(at, f) / sc));
+    return { t, near: Math.min(near, FAR) - FRIEND_W * mate + Math.random() * 0.05, seen };
   });
   const hidden = scored.filter((s) => !s.seen);
   const pool = (hidden.length ? hidden : scored).sort((a, b) => b.near - a.near);
-  const n = foes.length ? Math.min(pool.length, Math.max(BEST, Math.round(pool.length * 0.1))) : pool.length;
+  const n = foes.length || friends.length ? Math.min(pool.length, Math.max(BEST, Math.round(pool.length * 0.1))) : pool.length;
   const pick = pool[Math.floor(Math.random() * n)];
   return faceOpen(W, pick.t.M);
 }

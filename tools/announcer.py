@@ -50,6 +50,20 @@ LINES = {
     'lead_taken': 'You have taken the lead!',
     'lead_lost': 'You have lost the lead!',
     'fight': 'Fight!',
+    # team modes (tdm, ctf)
+    'red_leads': 'Red team leads!',
+    'blue_leads': 'Blue team leads!',
+    'teams_tied': 'Teams are tied!',
+    'red_wins': 'Red team wins the match!',
+    'blue_wins': 'Blue team wins the match!',
+    'red_flag_taken': 'Red flag taken!',
+    'blue_flag_taken': 'Blue flag taken!',
+    'red_flag_dropped': 'Red flag dropped!',
+    'blue_flag_dropped': 'Blue flag dropped!',
+    'red_flag_returned': 'Red flag returned!',
+    'blue_flag_returned': 'Blue flag returned!',
+    'red_team_scores': 'Red team scores!',
+    'blue_team_scores': 'Blue team scores!',
 }
 
 # deep + punchy: pitch down ~12%, low-shelf boost, gentle drive, hard
