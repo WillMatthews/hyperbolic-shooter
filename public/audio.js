@@ -1,4 +1,4 @@
-// Synthesised audio (no assets): noise-buffer weapons, explosions, footsteps,
+// Synthesised audio (no assets; the announcer's clips play through voice()): noise-buffer weapons, explosions, footsteps,
 // a per-world ambient bed, all mixed through a master gain and
 // a compressor. Nothing is created until the first user gesture (browsers keep
 // an AudioContext suspended until then), and every call is wrapped so a missing
@@ -7,6 +7,9 @@
 let actx = null, master = null, bus = null, ambBus = null, noiseBuf = null;
 export let volume = 1;
 let worldKey = null, bed = null;
+const unlockFns = [];
+// run fn once the AudioContext exists (now, if it already does)
+export function onUnlock(fn) { if (actx) fn(); else unlockFns.push(fn); }
 
 export function setVolume(v) {
   volume = Math.max(0, Math.min(1, +v || 0));
@@ -37,6 +40,7 @@ function unlock() {
       const d = noiseBuf.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
       if (worldKey) setAmbience(worldKey, true);
+      for (const fn of unlockFns) try { fn(); } catch { /* optional */ }
     }
     if (actx.state === 'suspended') actx.resume();
   } catch { actx = null; }
@@ -322,3 +326,24 @@ export function setAmbience(key, force = false) {
 
 // debugging: the live graph state
 export const audioDebug = () => ({ state: actx?.state ?? 'none', world: worldKey, bed: bed?.key, bedGain: bed?.g.gain.value, master: master?.gain.value });
+
+// ---------------------------------------------------------------- voice
+
+// Decoded clips (the announcer) play straight into the master, dry, and duck
+// the sfx and ambience for their length.
+export async function decode(bytes) { return actx ? actx.decodeAudioData(bytes) : null; }
+export function voice(buf, gain = 1, duck = 0.55) {
+  try {
+    if (!live() || !buf) return false;
+    const t = actx.currentTime, s = actx.createBufferSource(), g = actx.createGain();
+    s.buffer = buf; g.gain.value = gain;
+    s.connect(g).connect(master);
+    s.start(t);
+    for (const b of [bus, ambBus]) {
+      b.gain.cancelScheduledValues(t);
+      b.gain.setTargetAtTime(duck, t, 0.03);
+      b.gain.setTargetAtTime(1, t + buf.duration, 0.15);
+    }
+    return true;
+  } catch { return false; }
+}

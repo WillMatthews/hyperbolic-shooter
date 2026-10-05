@@ -7,7 +7,7 @@
 
 import http from 'node:http';
 import os from 'node:os';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -17,10 +17,11 @@ import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
 import { setWorldLookup } from './public/portalgeo.js';
 import { createBots } from './bots.js';
 import { createPickups } from './pickups.js';
+import { createAnnouncer } from './announcer.js';
 
 const PORT = +process.env.PORT || 8080;
 const ROOT = fileURLToPath(new URL('./public/', import.meta.url));
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg' };
 const COLORS = ['#ffcc33', '#4dd2ff', '#ff5c8a', '#7dff6b', '#c38bff', '#ff8c3a', '#ffffff', '#3affd2'];
 const TICK = 1 / SNAP_HZ;
 const MAX_REWIND = 250;   // ms of lag compensation
@@ -43,6 +44,7 @@ const worlds = Object.fromEntries(
 setWorldLookup((k) => worlds[k]);
 const players = new Map(); // id → player
 const gone = new Set();    // bullet ids already claimed by a hit
+const booms = new Map();   // rocket bid → {far, ported, K}, for the announcer's specials
 let nextId = 1;
 
 const inWorld = (key) => [...players.values()].filter((p) => p.w === key);
@@ -66,6 +68,7 @@ const broadcast = (msg, except) => {
   for (const p of players.values()) if (p.id !== except && p.ws?.readyState === 1) p.ws.send(s);
 };
 const feed = (text) => broadcast({ t: 'feed', text });
+const announcer = createAnnouncer({ players, send, broadcast, feed });
 const validM = (m) => Array.isArray(m) && m.length === 16 && m.every(Number.isFinite);
 const clampDmg = (wep, dmg) => Math.max(0, Math.min(Object.hasOwn(MAX_DMG, wep) ? MAX_DMG[wep] : 0, +dmg || 0));
 const str = (x, n) => (typeof x === 'string' || typeof x === 'number' ? String(x).slice(0, n) : '');
@@ -87,7 +90,8 @@ function claimBullet(bid) {
 // a kill-feed line with both names in their colours
 const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kill: { a: a && { name: a.name, color: a.color }, v: { name: v.name, color: v.color }, wep } });
 
-function damage(victim, dmg, attacker, wep) {
+// info: what the shot knew, for the announcer (head, far, K, ported)
+function damage(victim, dmg, attacker, wep, info) {
   if (dmg <= 0 || victim.hp <= 0 || victim.dead) return;
   victim.hp -= dmg;
   if (attacker && attacker !== victim) send(attacker.ws, { t: 'hc', id: victim.id, kill: victim.hp <= 0, dmg: Math.round(dmg) });
@@ -105,26 +109,30 @@ function damage(victim, dmg, attacker, wep) {
     attacker.kills = (attacker.kills || 0) + 1;
     killFeed(`${attacker.name} ▸ ${victim.name}`, attacker, victim, wep);
   }
+  announcer.kill(attacker, victim, wep, info);
   send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'the void', wep });
 }
 
 function onHit(victim, msg) {
   if (ARSENAL[msg.wep]?.hitscan || (victim.protUntil || 0) > Date.now()) return; // hitscan goes through onFire
   if (!claimBullet(msg.bid)) return;
-  damage(victim, clampDmg(msg.wep, msg.dmg), players.get(msg.by) || null, msg.wep);
+  damage(victim, clampDmg(msg.wep, msg.dmg), players.get(msg.by) || null, msg.wep, boomInfo(msg.bid));
 }
+
+// splash reports carry `${boom bid}:${victim}`
+const boomInfo = (bid) => booms.get(String(bid || '').replace(/:[^:]*$/, ''));
 
 function onNpcHit(shooter, msg) {
   if (!claimBullet(msg.bid)) return;
   if (msg.kind !== 'bot') return;
   const b = players.get(msg.id);
-  if (b?.bot && b.w === msg.w) damage(b, clampDmg(msg.wep, msg.dmg), shooter, msg.wep);
+  if (b?.bot && b.w === msg.w) damage(b, clampDmg(msg.wep, msg.dmg), shooter, msg.wep, boomInfo(msg.bid));
 }
 
 // Tell a victim where server-resolved damage came from, then apply it.
-function hurt(victim, dmg, attacker, wep, from) {
+function hurt(victim, dmg, attacker, wep, from, info) {
   send(victim.ws, { t: 'hurt', by: attacker?.id ?? null, wep, dmg, w: victim.w, p: from && Array.from(from, r6) });
-  damage(victim, dmg, attacker, wep);
+  damage(victim, dmg, attacker, wep, info);
 }
 
 // Hitscan from a human: {w, wep, frames, lens, hits:[{id, dmg}], rt}. Each
@@ -154,6 +162,7 @@ function onFire(shooter, msg) {
   rt = Math.min(rt, now);
   const sp = W.sp, B = frames.map((f) => sp.renorm(Float64Array.from(f)));
   const total = new Map(); // victim → summed damage: one 'hurt' and one 'hc' per victim per volley
+  const info = new Map();  // victim → {head, far, K} for the announcer
   for (const h of hits) {
     const v = players.get(h?.id), dmg = +h?.dmg;
     if (!v || v === shooter || v.dead || v.w !== msg.w || (v.protUntil || 0) > now) { bad('victim'); continue; }
@@ -161,12 +170,15 @@ function onFire(shooter, msg) {
     const s = sample(v.hist || [], rt, geo);
     if (!s?.M || s.dead || s.w !== msg.w) { bad('history'); continue; }
     const c = sp.lift(pos(s.M), (s.y || 0) + PLAYER.body * sc);
-    if (!B.some((F, i) => rayHit(sp, F, lens[i] + HIT_TOL * sc, c, HIT_TOL * sc) >= 0)) { bad('miss'); continue; }
+    const far = Math.max(...B.map((F, i) => rayHit(sp, F, lens[i] + HIT_TOL * sc, c, HIT_TOL * sc)));
+    if (far < 0) { bad('miss'); continue; }
     if (msg.wep === 'rg' && total.has(v)) continue; // the rail pierces: each victim once
     netStats.hitsOk++;
     total.set(v, (total.get(v) || 0) + dmg);
+    const o = info.get(v) || { K: W.world.K, far: 0, head: false };
+    info.set(v, { ...o, far: Math.max(o.far, far), head: o.head || h.head === true }); // head: the shooter's head-sphere test, trusted
   }
-  for (const [v, dmg] of total) hurt(v, dmg, shooter, msg.wep, pos(B[0]));
+  for (const [v, dmg] of total) hurt(v, dmg, shooter, msg.wep, pos(B[0]), info.get(v));
 }
 
 // ---------------------------------------------------------------- bots + pickups
@@ -212,6 +224,13 @@ const server = http.createServer(async (req, res) => {
       return [k, { n: here.filter((p) => !p.bot).length, who: here.map((p) => ({ name: p.name, color: p.color, bot: !!p.bot, score: p.score })) }];
     }))));
     return;
+  }
+  if (url.pathname === '/sfx/announcer-custom/') {
+    // the user's own announcer clips (gitignored folder): the client prefers these over the generated mp3s
+    let files = [];
+    try { files = (await readdir(join(ROOT, 'sfx/announcer-custom'))).filter((f) => /\.(wav|mp3|ogg)$/i.test(f)); } catch { /* none */ }
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-cache' });
+    return void res.end(JSON.stringify(files));
   }
   const file = normalize(join(ROOT, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname)));
   if (!file.startsWith(ROOT)) return void res.writeHead(403).end();
@@ -271,15 +290,18 @@ wss.on('connection', (ws) => {
         break;
       case 'fire': onFire(me, msg); break;
       case 'world':
-        if (isWorld(msg.w) && msg.w !== me.w) { me.w = msg.w; me.m = null; }
+        if (isWorld(msg.w) && msg.w !== me.w) { me.w = msg.w; me.m = null; me.hopAt = Date.now(); }
         break;
       case 'shot':
         if (isWorld(msg.w) && Array.isArray(msg.frames) && msg.frames.length <= 16 && msg.frames.every(validM))
           broadcast({ t: 'shot', id: me.id, w: msg.w, wep: str(msg.wep, 12), frames: msg.frames.map(lean), bid: str(msg.bid, 40) }, me.id);
         break;
       case 'boom':
-        if (isWorld(msg.w) && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite))
+        if (isWorld(msg.w) && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite)) {
+          if (booms.size > 2000) booms.clear();
+          booms.set(str(msg.bid, 40), { far: +msg.far || 0, ported: msg.ported === true, K: worlds[msg.w].world.K });
           broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: str(msg.bid, 40), wep: 'rl' }, me.id);
+        }
         break;
       case 'hit': onHit(me, msg); break;
       case 'npc': onNpcHit(me, msg); break;
@@ -291,6 +313,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     if (!me) return;
     players.delete(me.id);
+    announcer.leave(me);
     broadcast({ t: 'leave', id: me.id });
     feed(`${me.name} left`);
   });
