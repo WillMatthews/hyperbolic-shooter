@@ -1,8 +1,8 @@
 // A world's static content: geometry, tiling, layout and GPU meshes.
 // One WorldView per geometry, built lazily and cached (portals need several).
 
-import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul } from './geom.js';
-import { layout, PLAYER } from './shared.js';
+import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos } from './geom.js';
+import { layout, PLAYER, PICKUP } from './shared.js';
 import { Builder, draw } from './render.js';
 
 const WHITE = [1, 1, 1];
@@ -71,6 +71,24 @@ export class WorldView {
       drone.flatTri(c, a, tip, [1, 0.35, 0.5], [0, 0, 0]);
     }
 
+    // health orb: glowing green sphere pierced by a bright white cross
+    const orb = new Builder(sp, sc);
+    const R = 0.07, NLAT = 7, NLON = 12;
+    const S = (i, j) => {
+      const th = (Math.PI * i) / NLAT, ph = (2 * Math.PI * j) / NLON;
+      return [R * Math.sin(th) * Math.cos(ph), R * Math.cos(th), R * Math.sin(th) * Math.sin(ph)];
+    };
+    for (let i = 0; i < NLAT; i++)
+      for (let j = 0; j < NLON; j++) {
+        const col = [0.3 + 0.35 * Math.sin((Math.PI * (i + 0.5)) / NLAT) ** 4, 1, 0.45 + 0.3 * ((i + j) % 2)];
+        orb.flatTri(S(i, j), S(i + 1, j), S(i + 1, j + 1), col, [0, 0, 0], 1, { unlit: true });
+        orb.flatTri(S(i, j), S(i + 1, j + 1), S(i, j + 1), col, [0, 0, 0], 1, { unlit: true });
+      }
+    const cw = 0.022, cl = 0.095;
+    orb.box(-cl, cl, -cw, cw, -cw, cw, WHITE, 1, { unlit: true });
+    orb.box(-cw, cw, -cl, cl, -cw, cw, WHITE, 1, { unlit: true });
+    orb.box(-cw, cw, -cw, cw, -cl, cl, WHITE, 1, { unlit: true });
+
     const bullet = new Builder(sp, sc);
     bullet.box(-0.018, 0.018, -0.018, 0.018, -0.04, 0.04, WHITE, 1, { unlit: true });
 
@@ -86,7 +104,7 @@ export class WorldView {
 
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
-      avatar: avatar.mesh(), drone: drone.mesh(), bullet: bullet.mesh(),
+      avatar: avatar.mesh(), drone: drone.mesh(), bullet: bullet.mesh(), orb: orb.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),
     };
   }
@@ -101,6 +119,24 @@ export class WorldView {
     }
     for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull });
     for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2 });
+  }
+
+  // bobbing, spinning health orbs at the pickup sites flagged available
+  drawPickups(avail, t) {
+    if (!avail) return;
+    const { sp, W, meshes } = this, sc = W.scale;
+    for (const s of this.L.pickups) {
+      if (!avail[s.id]) continue;
+      const h = (0.2 + 0.03 * Math.sin(t * 2.4 + s.id)) * sc, g = 0.85 + 0.15 * Math.sin(t * 5 + s.id);
+      draw(meshes.orb, mul(mul(mul(s.M, sp.trans(1, h)), sp.rot(0, 2, t * 1.6)), sp.rot(1, 2, 0.35)), [g, 1, g], { glow: 1, cull: 0.3 * sc });
+    }
+  }
+
+  // index of an available pickup within reach of floor frame M, or -1
+  pickupNear(avail, M) {
+    if (!avail) return -1;
+    const s = this.L.pickups.find((s) => avail[s.id] && this.sp.dist(pos(s.M), pos(M)) < PICKUP.radius * this.W.scale);
+    return s ? s.id : -1;
   }
 
   randomSpawn() {

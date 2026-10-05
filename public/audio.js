@@ -11,6 +11,7 @@ const SPECS = {
   hurt: ['sawtooth', 200, 60, 0.2, 0.15],
   boom: ['sawtooth', 160, 30, 0.35, 0.15],
   die: ['sawtooth', 400, 40, 0.8, 0.2],
+  pickup: ['sine', 520, 1560, 0.25, 0.2],
 };
 
 // kind: a SPECS key; vol: 0..1; pan: -1 (left) .. 1 (right)

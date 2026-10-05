@@ -21,6 +21,8 @@ const remotes = new Map();                  // id → remote player (human or bo
 const drones = new Map();                   // world key → Map(id → drone)
 let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let sparks = [];                            // {w, B, age, life, v, rgb}
+let pickups = {};                           // world key → [available, …]
+let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false, bulletSeq = 0;
 const settings = { sens: 1, fov: 75, vol: 0.8 };
 
@@ -76,6 +78,7 @@ function onMsg(msg) {
         let r = remotes.get(p.id);
         if (!r) remotes.set(p.id, (r = { M: null, target: null }));
         if (r.w !== p.w) r.M = null; // changed world: snap, don't interpolate
+        if (p.dead && !r.dead && r.M && r.w === p.w) explode(r.w, r.M, r.rgb);
         Object.assign(r, { w: p.w, name: p.name, color: p.color, rgb: hexRGB(p.color), pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, deaths: p.deaths, bot: p.bot, dead: p.dead, wep: p.wep });
         r.target = p.m ? Float64Array.from(p.m) : null;
         if (!r.M && r.target) r.M = r.target.slice();
@@ -92,6 +95,7 @@ function onMsg(msg) {
         for (const id of map.keys()) if (!dseen.has(id)) map.delete(id);
       }
       for (const key of drones.keys()) if (!(key in msg.d)) drones.delete(key);
+      pickups = msg.k || {};
       break;
     }
     case 'shot': {
@@ -123,6 +127,12 @@ function onMsg(msg) {
     }
     case 'leave':
       remotes.delete(msg.id);
+      break;
+    case 'picked':
+      me.hp = msg.hp;
+      if (pickups[msg.w]) pickups[msg.w][msg.id] = false;
+      flash(0.7, '#5cff8a');
+      sfx('pickup');
       break;
   }
 }
@@ -242,6 +252,14 @@ function update(dt) {
           sfx('hit');
           break;
         }
+      if (!b.dead)
+        for (const [id, r] of remotes)
+          if (r.bot && !r.dead && r.M && r.w === b.w && bsp.dist(bp, centerOf(v, r.M, r.y)) < v.dim.hitR) {
+            net({ t: 'npc', kind: 'bot', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
+            b.dead = true;
+            sfx('hit');
+            break;
+          }
     }
     if (!b.dead && b.w === me.w && (b.owner !== myId || b.age > 0.4) && sp.dist(bp, myC) < d.hitR) {
       net({ t: 'hit', by: b.owner, wep: b.wep, dmg: wep.dmg, bid: b.bid });
@@ -259,6 +277,10 @@ function update(dt) {
       flash(0.8);
       sfx('hurt');
     }
+
+  pickT -= dt;
+  const pk = me.hp < 100 && pickT <= 0 ? view.pickupNear(pickups[me.w], me.M) : -1;
+  if (pk >= 0) { net({ t: 'pickup', w: me.w, id: pk }); pickT = 0.4; }
 
   for (const s of sparks) { s.B = mul(s.B, getWorld(s.w).sp.trans(2, -s.v * dt)); s.age += dt; }
   sparks = sparks.filter((s) => s.age < s.life);
@@ -287,6 +309,7 @@ function renderWorld(v, V, sign, clip = null) {
     const bob = Math.sin(d.spin * 1.7) * 0.02 * sc;
     draw(m.drone, mul(mul(d.M, sp.trans(1, DRONE.height * sc + bob)), sp.rot(0, 2, d.spin)), WHITE);
   }
+  v.drawPickups(pickups[v.key], performance.now() / 1000);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   for (const s of sparks) if (s.w === v.key) draw(m.bullet, s.B, s.rgb, { glow: 1 });
 }
@@ -345,6 +368,7 @@ function drawMinimap() {
   }
   mm.stroke();
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
+  for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) dot(pos(s.M), '#5cff8a', 3.5);
   for (const d of worldDrones(me.w).values()) dot(pos(d.M), '#ff4d6d', 3);
   for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
   mm.restore();
@@ -398,7 +422,7 @@ function drawHUD() {
 }
 
 let flashT = 0;
-function flash(a) { $('flash').style.opacity = a; clearTimeout(flashT); flashT = setTimeout(() => ($('flash').style.opacity = 0), 120); }
+function flash(a, col = '#ff2a2a') { $('flash').style.background = `radial-gradient(transparent 40%, ${col})`; $('flash').style.opacity = a; clearTimeout(flashT); flashT = setTimeout(() => ($('flash').style.opacity = 0), 120); }
 
 // ---------------------------------------------------------------- menu & loop
 
@@ -455,4 +479,4 @@ else {
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, drones, remotes, keys, net, enterWorld, getWorld, mul, pos };
+window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, drones, remotes, keys, net, enterWorld, getWorld, mul, pos };
