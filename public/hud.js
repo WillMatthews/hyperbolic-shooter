@@ -135,6 +135,19 @@ export function showDeath(title, sub) {
 }
 export function deathCountdown(t) { $('death-count').textContent = t > 0 ? `respawning in ${t.toFixed(1)}` : ''; }
 export function hideDeath() { $('death').style.display = 'none'; }
+// Speedometer (toggle with `), horizontal speed in Quake units/s. Remembered per browser.
+let speedoOn = false;
+try { speedoOn = localStorage.getItem('hypo-speedo') === '1'; } catch { /* storage blocked */ }
+export function toggleSpeedo() {
+  speedoOn = !speedoOn;
+  try { localStorage.setItem('hypo-speedo', speedoOn ? '1' : '0'); } catch { /* storage blocked */ }
+}
+export function speedo(qu) {
+  const el = $('speedo');
+  el.style.display = speedoOn ? 'block' : 'none';
+  if (speedoOn) el.textContent = `${Math.round(qu)} ups`;
+}
+
 export function shield(a) { $('shield').style.opacity = a; }
 
 // ---------------------------------------------------------------- label visibility

@@ -30,9 +30,22 @@ Rockets are detonated by their shooter (`boom`), and each client computes its ow
 
 ## Controls
 
-`WASD` move · mouse look · click fire · `Space` jump · `1`–`4` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `Esc` menu.
+`WASD` move · mouse look · click fire · `Space` jump (hold to bunny-hop) · `1`–`4` / wheel / `Q` weapons · `←` `→` turn · `Tab` scoreboard · `` ` `` speedometer · `Esc` menu.
 
-The menu has a **settings** panel (mouse sensitivity, field of view 60–110°, master volume), saved in your browser, and each world card shows who is playing there right now.
+The menu has a **settings** panel (mouse sensitivity, field of view 60–120°, default 100°, master volume), saved in your browser, and each world card shows who is playing there right now.
+
+## Movement
+
+`public/movement.js` is Quake 3's pmove on a curved floor, with 1 player unit ≈ 165 Quake units (qu):
+
+- **Numbers**: run 320 qu/s, ground `accel 10`, `friction 6` with `stopspeed 100`, air `airaccel 1`, gravity 800 qu/s², jump 270 qu/s (≈ 46 qu high, 0.675 s in the air). Measured: full speed in ~0.15 s, a stop from 320 in ~40 qu.
+- **Velocity is a tangent vector** in the player's local frame. Each step moves the frame by the geodesic translation `M·transl(v·dt)`, which parallel-transports it, so a coasting player follows a true geodesic and keeps their local velocity. Turning counter-rotates the velocity's local coordinates: it belongs to the world, not the camera.
+- **Strafe-jumping and bunny-hopping**: Q3's accelerate only caps the velocity's component along the wish direction, so air-strafing at an angle gains speed. Holding `Space` re-jumps on the landing frame with no friction. A scripted strafe-jumper goes 320 → 490 → 613 → 715 qu/s over three hops.
+- **Collision** slides: on contact the move advances to the wall (bisection), the velocity is clipped against a wall normal estimated by probing 16 directions round the player, and the rest of the frame is spent sliding (up to 4 clips a frame). Moves are substepped at 0.04 units, thinner than any pillar, so nothing tunnels.
+- **Jump pads** (glowing orange rings, on the minimap too) sit at `layout().pads` sites, one or two per world. Stepping on one sets your velocity to the pad's launch (up 3.2, forward 2.4 units/s: ≈ 1 unit high, 3 units long), aimed at the arena centre.
+- **Knockback**: `applyKnock(view, me, from, strength)` pushes you away from a world point at `strength` units/s, horizontally and vertically (rocket jumps). Weapons reach it as `G.knock(p, s)`.
+- **Portals** carry velocity through: the local-frame velocity keeps its coordinates on the far side, scaled by the world-scale ratio like your height, so speed in qu/s is unchanged.
+- Console: `hypo.vel()` gives `{vx, vz, vy, y, qu}`; `hypo.knock(p, s)`.
 
 ## HUD and feedback
 

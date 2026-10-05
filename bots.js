@@ -199,6 +199,7 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
     }
 
     if (fwd || side) {
+      // PLAYER.speed is the players' Q3 run speed (320 qu/s), so full-speed bots keep up
       const step = (PLAYER.speed * sc * speed * dt) / Math.hypot(fwd, side);
       const tryMove = (sx, sz) => {
         const N = sp.planeFix(mul(mul(b.M, sp.trans(0, sx)), sp.trans(2, -sz)));
