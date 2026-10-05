@@ -26,7 +26,7 @@ const FIELDS = [
   { k: 'timeLimit', label: 'time limit', opts: [[0, 'none'], 2, 5, 10, 15, 20, 30].map((o) => (Array.isArray(o) ? o : [o, `${o} min`])) },
   { k: 'world', label: 'start world', opts: [['random', 'random'], ...Object.values(WORLDS).map((w) => [w.key, w.name])] },
   { k: 'bots', label: 'bots', check: true },
-  { k: 'botCount', label: 'bots per world', opts: [1, 2, 3, 4, 5, 6].map((n) => [n, n]) },
+  { k: 'botCount', label: 'bots per occupied world', opts: [1, 2, 3, 4, 5, 6].map((n) => [n, n]) },
   { k: 'botSkill', label: 'bot skill', opts: SKILLS.map((s, i) => [i + 1, `${i + 1} · ${s}`]) },
   { k: 'items', label: 'items', check: true },
 ];

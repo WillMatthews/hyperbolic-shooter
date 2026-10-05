@@ -12,16 +12,23 @@
 // view at a capped rate, holds fire while turning fast, and its noise grows
 // with the target's angular speed. Difficulty 1–5 (Q3's "I Can Win" …
 // "Nightmare!") is a lobby setting (setSkill); HYPO_BOT_SKILL sets its default.
-// The match (match.js) decides how many bots each world gets, when they may
-// move and shoot (live), and what they spawn with (kit).
+// The match (match.js) sizes the bot pool, says when they may move and shoot
+// (live), and what they spawn with (kit).
+//
+// Bots are one match-wide pool that follows the humans round the portal ring:
+// each world with humans gets a quota, and a bot in a world over its quota
+// (any world without humans) walks through portals (botnav.js) towards the
+// nearest world short of bots. They also chase a target that escapes through
+// a portal, and roam towards human worlds when idle with nobody about.
 
 import { ORIGIN, mul, pos, solidAt, walkable, propNear, TOWER_H } from './public/geom.js';
 import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, useful, spreadIn, bodyY } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
 import { pmove } from './public/movement.js';
-import { raySegments, blocked } from './public/portalgeo.js';
+import { raySegments, blocked, crossed } from './public/portalgeo.js';
 import { tally } from './match.js';
 import { pickSpawn } from './spawns.js';
+import { navTo, navPoint, slotToward, ringDist } from './botnav.js';
 
 const RL = ARSENAL.rl;
 const SELF_SPLASH = 0.5;   // own rockets hurt half (as for humans)
@@ -33,6 +40,15 @@ const STICKY = 0.75;       // current target's distance multiplier when re-choos
 const LOS_EVERY = 0.12;    // s between line-of-sight checks
 const LEAD = process.env.HYPO_BOT_LEAD !== '0'; // A/B switch for tests
 const SUBSTEPS = 2;        // pmove steps per server tick
+const MAX_BOTS = BOT_NAMES.length; // pool cap, match-wide
+const SHRINK = 8;          // s a too-big pool waits before bots leave (humans may come back)
+const TRIP_MS = 45000;     // a trip is re-thought after this long
+const CHASE_MS = 12000;    // ...a chase gives up sooner
+const CHASE_R = 1.5;       // player units: target last seen this near a portal it went through
+const MAX_CHASE = 2;       // bots chasing one player through portals
+const BACK_MS = 10000;     // no going back through the arrival portal this soon (unless chasing)
+const ROAM = 8;            // s idle with nobody about before roaming to another world
+const SPREAD = 0.35;       // a target's distance grows this much per other bot already on it
 const TAU = 2 * Math.PI;
 const rand = (a, b) => a + Math.random() * (b - a);
 const clamp = (x, a) => Math.max(-a, Math.min(a, x));
@@ -63,12 +79,12 @@ const LEVELS = {
 };
 export const BOT_SKILL = Math.max(1, Math.min(5, Math.round(+process.env.HYPO_BOT_SKILL || 2)));
 
-// count(w): bots wanted in world w while a human plays there; live(): may bots
+// count(n): the bot pool while n worlds have humans in them; live(): may bots
 // move and shoot; kit(): a spawn loadout
 export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId, colors, count, live, kit }) {
   let rockets = []; // {w, B, age, owner, bid}
   let seq = 0, level = BOT_SKILL;
-  const stats = { fired: { mg: 0, lg: 0, rg: 0, rl: 0 }, hits: { mg: 0, lg: 0, rg: 0, rl: 0 }, losBlocked: 0 };
+  const stats = { fired: { mg: 0, lg: 0, rg: 0, rl: 0 }, hits: { mg: 0, lg: 0, rg: 0, rl: 0 }, losBlocked: 0, crossings: 0, chases: 0, roams: 0, gaveUp: 0 };
 
   const spawnFrame = (W, self = null) => pickSpawn(W, players, self);
   const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + bodyY(p.crouch) * W.W.scale);
@@ -105,15 +121,45 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     broadcast({ t: 'leave', id: b.id });
   }
 
-  // count(w) bots in every world that has a human player
-  function populate() {
-    for (const W of Object.values(worlds)) {
-      const here = [...players.values()].filter((p) => p.w === W.key);
-      const humans = here.filter((p) => !p.bot).length;
-      const bots = here.filter((p) => p.bot);
-      const want = humans ? count(W.key) : 0;
-      for (let i = bots.length; i < want; i++) add(W);
-      for (const b of bots.slice(want)) remove(b);
+  // ---- the pool: count(n) bots for n worlds with humans, split into quotas
+  // (an even share each, the remainder to the busiest). eff counts a bot where
+  // it is headed. Missing bots spawn in the world shortest of its quota; spare
+  // ones leave after SHRINK s, those away from humans first.
+  let shrinkT = 0, balanceT = 0, hum = {}, want = {}, eff = {};
+  function populate(dt) {
+    hum = {};
+    for (const p of players.values()) if (!p.bot && worlds[p.w]) hum[p.w] = (hum[p.w] || 0) + 1;
+    const occ = Object.keys(hum).sort((a, b) => hum[b] - hum[a]);
+    const pool = occ.length ? Math.min(MAX_BOTS, count(occ.length)) : 0;
+    want = {};
+    occ.forEach((w, i) => (want[w] = Math.floor(pool / occ.length) + (i < pool % occ.length ? 1 : 0)));
+    const bots = [...players.values()].filter((p) => p.bot);
+    eff = {};
+    for (const b of bots) { const e = b.trip?.to ?? b.w; eff[e] = (eff[e] || 0) + 1; }
+    const short = () => occ.reduce((a, w) => ((eff[w] || 0) - want[w] < (eff[a] || 0) - want[a] ? w : a), occ[0]);
+    if (bots.length < pool) {
+      shrinkT = 0;
+      for (let i = bots.length; i < pool; i++) { const w = short(); add(worlds[w]); eff[w] = (eff[w] || 0) + 1; }
+    } else if (bots.length > pool && (!pool || (shrinkT += dt) > SHRINK)) {
+      const spare = bots.sort((a, b) => !!hum[a.w] - !!hum[b.w] || !!a.tgt - !!b.tgt).slice(0, bots.length - pool);
+      for (const b of spare) { remove(b); eff[b.trip?.to ?? b.w]--; }
+    } else if (bots.length === pool) shrinkT = 0;
+    if ((balanceT -= dt) <= 0) { balanceT = 1; balance(bots); }
+  }
+
+  // Send bots in worlds over quota towards the nearest world under it.
+  function balance(bots) {
+    const now = Date.now(), under = () => Object.keys(want).filter((w) => (eff[w] || 0) < want[w]);
+    const order = bots.filter((b) => players.has(b.id) && b.trip?.why !== 'chase' && !(b.tripCD > now))
+      .sort((a, b) => !!hum[a.w] - !!hum[b.w] || !!a.tgt - !!b.tgt);
+    for (const b of order) {
+      const e = b.trip?.to ?? b.w;
+      if ((eff[e] || 0) <= (want[e] || 0)) continue;
+      const cand = under();
+      if (!cand.length) break;
+      const D = cand.reduce((a, w) => (ringDist(b.w, w) < ringDist(b.w, a) ? w : a));
+      eff[e]--; eff[D] = (eff[D] || 0) + 1;
+      b.trip = D === b.w ? null : { to: D, why: 'balance', until: now + TRIP_MS };
     }
   }
 
@@ -203,16 +249,21 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   }
 
   // Nearest opponent in b's world. The current target counts STICKY nearer so
-  // bots don't flicker between targets.
+  // bots don't flicker between targets; one other bots are already on counts
+  // farther (so they don't all dogpile one human); one it chased here nearer.
   function pickTarget(b, W, here) {
     let best = null, bd = W.world.aggro;
     const skip = (key) => b.ignore && b.ignore.key === key && b.ignore.until > 0;
     for (const p of players.values()) {
       if (p === b || p.w !== b.w || p.dead || !p.m) continue;
       const key = `p${p.id}`;
-      let d = W.sp.dist(here, pos(p.m));
+      const dist = W.sp.dist(here, pos(p.m));
+      let d = dist, on = 0;
+      for (const o of players.values()) if (o.bot && o !== b && o.tgt === key) on++;
+      d *= 1 + SPREAD * on;
       if (key === b.tgt) d *= STICKY;
-      if (d < bd && !skip(key)) { bd = d; best = { key, p, d, at: centre(W, p) }; }
+      if (b.prefer?.id === p.id && b.prefer.until > Date.now()) d *= 0.5;
+      if (d < bd && !skip(key)) { bd = d; best = { key, p, d: dist, at: centre(W, p) }; }
     }
     return best;
   }
@@ -373,14 +424,16 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     b.pitch *= 0.9;
   }
 
-  // Simple prop avoidance (no navigation): if the way ahead is blocked, hop
-  // onto it when it is low enough, else steer round it to the side that is
-  // clear, sticking to that side for a while.
+  // Local avoidance: if the way ahead is blocked (scenery, props, or a portal
+  // opening the bot isn't heading through), hop onto it when it is low
+  // enough, else steer round it to the side that is clear, sticking to that
+  // side for a while.
   function avoid(b, W, cmd, dt) {
     const L = Math.hypot(cmd.fwd, cmd.side);
     if (!L) return;
-    const { sp } = W, sc = W.W.scale, T = W.tiling, r = 0.24 * sc;
-    const free = (x, z, y) => { const p = pos(mul(b.M, sp.transl([x * r, 0, z * r]))); return walkable(sp, T, p, sc, y) && !blocked(W, p); };
+    const { sp } = W, sc = W.W.scale, T = W.tiling, r = 0.24 * sc, here = pos(b.M);
+    const opening = (p) => W.layout.portals.some((q) => !(b.nav?.w === W.key && q.slot === b.nav.slot) && crossed(W, q, here, p));
+    const free = (x, z, y) => { const p = pos(mul(b.M, sp.transl([x * r, 0, z * r]))); return walkable(sp, T, p, sc, y) && !blocked(W, p) && !opening(p); };
     const wx = cmd.side / L, wz = -cmd.fwd / L;
     if ((b.avoidT -= dt) <= 0) b.avoidS = 0;
     if (free(wx, wz, b.y)) return;
@@ -393,20 +446,37 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       }
   }
 
-  // Q3 pmove, as humans move. Bots stay in their world: a step through a
-  // portal opening is undone and bounces back.
+  // Unit normal (local x, z of frame M) of portal p's plane.
+  function portalNormal(W, p, M) {
+    const { sp } = W, q = sp.log(sp.apply(p.Pinv, pos(M)));
+    const at = (dz) => sp.log(sp.apply(sp.inv(M), pos(mul(p.P, sp.transl([q[0], 0, q[2] + dz])))));
+    const a = at(-1e-3 * W.W.scale), c = at(1e-3 * W.W.scale), l = Math.hypot(c[0] - a[0], c[2] - a[2]) || 1;
+    return [(c[0] - a[0]) / l, (c[2] - a[2]) / l];
+  }
+
+  // Q3 pmove, as humans move. A step through the portal the bot is heading
+  // for takes it to the other world (pmove has already carried the frame and
+  // rescaled velocity and height); a step through any other opening is undone
+  // and the bot slides along it as along a wall.
   function move(b, W, dt, cmd, hasTgt) {
-    const { sp } = W, sc = W.W.scale, h = dt / SUBSTEPS;
+    const h = dt / SUBSTEPS;
     avoid(b, W, cmd, dt);
     for (let i = 0; i < SUBSTEPS; i++) {
       const save = { M: b.M, vx: b.vx, vz: b.vz, vy: b.vy, y: b.y };
       const ev = pmove(W, b, h, cmd);
-      if (ev.hop) {
-        Object.assign(b, save, { vx: -save.vx, vz: -save.vz, vf: save.M.slice(), vw: b.w });
+      if (ev.hop && b.nav?.w === W.key && ev.hop.dest === b.nav.dest) {
+        arrive(b, W, ev.hop);
+        W = worlds[b.w];
+      } else if (ev.hop) {
+        // any other opening is a wall: step back and slide along it
+        const n = portalNormal(W, W.layout.portals.find((q) => q.dest === ev.hop.dest), save.M);
+        const into = save.vx * n[0] + save.vz * n[1];
+        Object.assign(b, save, { vx: save.vx - n[0] * into * 1.3, vz: save.vz - n[1] * into * 1.3, vf: save.M.slice(), vw: b.w });
         b.strafe = -b.strafe;
       }
       if (ev.jump) b.hopSide = -b.hopSide;
     }
+    const { sp } = W, sc = W.W.scale;
     // stuck on scenery: flip the strafe, or turn away when roaming
     const slow = Math.hypot(b.vx, b.vz) < 0.3 * PLAYER.speed * sc;
     b.stuckT = (cmd.fwd || cmd.side) && slow && b.ground ? b.stuckT + dt : 0;
@@ -476,6 +546,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     }
     if (b.ignore) b.ignore.until -= dt;
     const tgt = pickTarget(b, W, pos(b.M));
+    chase(b, W, tgt);
     if (tgt?.key !== b.tgt) { b.tgt = tgt?.key ?? null; b.seen = 0; b.blockedT = 0; b.losT = 0; b.onT = 0; }
     b.seen += dt;
     b.wob += dt * rand(1.6, 3);
@@ -487,11 +558,81 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     const wep = ARSENAL[b.wep], cmd = { fwd: 0, side: 0, jump: false };
     if (tgt) trigger(b, W, wep, dt, combat(b, W, tgt, wep, dt, cmd));
     else { travel(b, W, dt, cmd); b.turnW = 0; }
-    // an item it wants overrides the movement (still facing and shooting the target)
-    const goal = seekItem(b, W, pos(b.M), dt, !!tgt);
-    if (goal) [cmd.fwd, cmd.side] = steer(b, W, goal, !tgt, dt);
+    // a portal it is heading for, or an item it wants, overrides the movement
+    // (still facing and shooting the target): a chase first, then items in a
+    // world with humans, then the trip
+    const item = seekItem(b, W, pos(b.M), dt, !!tgt);
+    const urgent = b.trip && (b.trip.why === 'chase' || !hum[b.w]);
+    const portal = (!item || urgent) && tripPoint(b, W, tgt, dt);
+    const goal = portal || item;
+    if (b.exitT > 0) { // just came through: keep going the way we came out, clear of the arch
+      b.exitT -= dt;
+      const l = Math.hypot(b.vx, b.vz);
+      [cmd.fwd, cmd.side] = l > 1e-6 ? [-b.vz / l, b.vx / l] : [1, 0];
+    } else if (goal) {
+      [cmd.fwd, cmd.side] = steer(b, W, goal, !tgt, dt);
+      if (portal) cmd.jump = false;
+    }
     move(b, W, dt, cmd, !!tgt);
-    W.layout.pickups.forEach((s) => pickups.take(b, s.id)); // whatever it walks over and can use
+    worlds[b.w].layout.pickups.forEach((s) => pickups.take(b, s.id)); // whatever it walks over and can use
+  }
+
+  // ---- travel between worlds
+
+  // b's target went out of sight: if it was last seen near a portal leading to
+  // the world it is in now, follow it through for a while.
+  function chase(b, W, tgt) {
+    const now = Date.now(), last = b.seenP;
+    if (last && last.key !== tgt?.key) {
+      b.seenP = null;
+      const p = players.get(last.id), sc = W.W.scale;
+      const busy = () => [...players.values()].filter((o) => o.bot && o.trip?.why === 'chase' && o.trip.id === last.id).length;
+      const via = p && !p.dead && p.w !== b.w && last.w === b.w && now - last.t < 1500 && b.trip?.why !== 'chase' &&
+        W.layout.portals.find((q) => q.dest === p.w && W.sp.dist(pos(q.P), last.pt) < CHASE_R * sc);
+      if (via && busy() < MAX_CHASE) { b.trip = { to: p.w, why: 'chase', id: p.id, until: now + CHASE_MS }; stats.chases++; }
+    }
+    if (tgt) b.seenP = { key: tgt.key, id: tgt.p.id, w: b.w, pt: pos(tgt.p.m), t: now };
+  }
+
+  // Where to steer for the current trip (the next portal on the way round the
+  // ring), or null. Also starts a roam when idle in a world without humans.
+  function tripPoint(b, W, tgt, dt) {
+    const now = Date.now();
+    if (!b.trip && !tgt && !b.goal && !hum[b.w] && Object.keys(hum).length) {
+      if ((b.idleT = (b.idleT || 0) + dt) > ROAM) {
+        // weighted towards portals with humans that way round the ring
+        const ports = W.layout.portals.filter((q) => !(b.back?.slot === q.slot && b.back.until > now));
+        const wt = ports.map((q) => 0.2 + Object.entries(hum).reduce((s, [w, n]) => s + (slotToward(b.w, w) === q.slot ? n / ringDist(b.w, w) : 0), 0));
+        let r = Math.random() * wt.reduce((a, x) => a + x, 0), k = 0;
+        while (k < ports.length - 1 && (r -= wt[k]) > 0) k++;
+        if (ports[k]) { b.trip = { to: ports[k].dest, why: 'roam', until: now + TRIP_MS }; stats.roams++; }
+        b.idleT = 0;
+      }
+    } else b.idleT = 0;
+    const t = b.trip;
+    if (!t) return (b.nav = null);
+    if (t.to === b.w || t.until < now) { b.trip = b.nav = null; return null; }
+    const slot = slotToward(b.w, t.to);
+    // no straight back through the portal we came out of (ping-pong), unless chasing
+    if (t.why !== 'chase' && b.back?.slot === slot && b.back.until > now) return (b.nav = null);
+    if (!b.nav || b.nav.w !== b.w || b.nav.slot !== slot) b.nav = navTo(W, slot);
+    const g = navPoint(W, b, b.nav, dt);
+    if (!g) { stats.gaveUp++; b.trip = b.nav = null; b.tripCD = now + 6000; }
+    return g;
+  }
+
+  // b stepped through the portal it was heading for (move()): switch worlds.
+  function arrive(b, W, h) {
+    const now = Date.now(), from = W.key, t = b.trip;
+    b.w = h.dest; b.M = h.M; b.m = Array.from(h.M);
+    b.hopAt = now; // announcer: "non-euclidean" kills
+    b.tgt = b.seenP = b.track = b.est = b.goal = b.ignore = b.nav = null;
+    b.seen = b.onT = b.losT = 0;
+    b.exitT = 0.5;
+    b.back = { slot: worlds[b.w].layout.portals.find((q) => q.dest === from).slot, until: now + BACK_MS };
+    if (t?.why === 'chase') b.prefer = { id: t.id, until: now + 5000 };
+    if (t?.to === b.w) b.trip = null;
+    stats.crossings++;
   }
 
   // Bot rockets. Humans in the blast compute their own splash from the
@@ -536,7 +677,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   return {
     stats,
     tick(dt) {
-      populate();
+      populate(dt);
       if (!live()) return void (rockets = []); // frozen: countdown, intermission
       for (const b of players.values()) if (b.bot) think(b, worlds[b.w], dt);
       tickRockets(dt);

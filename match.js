@@ -29,7 +29,7 @@ export function tally(p, wep, shots, hits) {
 export function createMatch({ clients, players, colors, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels }) {
   let phase = 'lobby', phaseEnd = 0, host = null, startWorld = 'E', results = null, lastSync = 0;
   let settings = { ...DEFAULT_SETTINGS, botSkill: bots.defaultSkill };
-  const cut = {}; // world → bots the host kicked this match
+  let cut = 0; // bots the host kicked this match
   const called = new Set();
   const humans = () => [...clients.values()];
   const left = () => (phase === 'lobby' ? 0 : Math.max(0, phaseEnd - Date.now()));
@@ -58,7 +58,7 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
     applyRules(settings);
     const keys = Object.keys(WORLDS);
     startWorld = settings.world === 'random' ? keys[Math.floor(Math.random() * keys.length)] : settings.world;
-    for (const k of Object.keys(cut)) delete cut[k];
+    cut = 0;
     called.clear();
     results = null;
     pickups.reset(itemsOn(settings));
@@ -128,8 +128,8 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
     get settings() { return settings; },
     rules,
     live: () => phase === 'live',
-    // bots per world that has a human player in it
-    botCount: (w) => (settings.bots ? Math.max(0, settings.botCount - (cut[w] || 0)) : 0),
+    // the match-wide bot pool when n worlds have humans in them (bots.js caps it)
+    botCount: (n) => (settings.bots ? Math.max(0, settings.botCount * n - cut) : 0),
 
     join(c) {
       const used = new Set(humans().map((x) => x.color));
@@ -222,7 +222,7 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
         case 'kick': {
           const b = players.get(+m.id);
           if (!isHost || !b?.bot) return;
-          cut[b.w] = (cut[b.w] || 0) + 1;
+          cut++;
           bots.kick(b.id);
           sync();
           return;
