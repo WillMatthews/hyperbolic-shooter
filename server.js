@@ -1,8 +1,7 @@
 // Static file server + one WebSocket match spanning every world.
 // Clients own their movement; victims report hits on themselves, shooters
-// report hits on NPCs (drones, bots); the server keeps score, runs the drones,
-// bots (bots.js) and health pickups (pickups.js) and relays a snapshot of
-// everything at 20 Hz.
+// report hits on bots; the server keeps score, runs the bots (bots.js) and
+// health pickups (pickups.js) and relays a snapshot of everything at 20 Hz.
 
 import http from 'node:http';
 import os from 'node:os';
@@ -10,8 +9,8 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { WORLDS, Space, ORIGIN, buildTiling, mul, pos } from './public/geom.js';
-import { layout, MAX_DMG, DRONE, PLAYER, WEAPONS } from './public/shared.js';
+import { WORLDS, Space, buildTiling } from './public/geom.js';
+import { layout, MAX_DMG, PLAYER, WEAPONS } from './public/shared.js';
 import { createBots } from './bots.js';
 import { createPickups } from './pickups.js';
 
@@ -26,12 +25,12 @@ const TICK = 0.05;
 const worlds = Object.fromEntries(
   Object.values(WORLDS).map((world) => {
     const tiling = buildTiling(world);
-    return [world.key, { key: world.key, world, sp: new Space(world.K), tiling, layout: layout(world, tiling), drones: new Map(), spawnTimer: 0 }];
+    return [world.key, { key: world.key, world, sp: new Space(world.K), tiling, layout: layout(world, tiling) }];
   }),
 );
 const players = new Map(); // id → player
 const gone = new Set();    // bullet ids already claimed by a hit
-let nextId = 1, nextDrone = 1;
+let nextId = 1;
 
 const inWorld = (key) => [...players.values()].filter((p) => p.w === key);
 
@@ -77,87 +76,20 @@ function damage(victim, dmg, attacker, wep) {
     attacker.score += 3;
     attacker.kills = (attacker.kills || 0) + 1;
     killFeed(`${attacker.name} ▸ ${victim.name}`, attacker, victim, wep);
-  } else killFeed(`${victim.name} was rammed by a drone`, null, victim, 'drone');
-  send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'a drone', wep });
+  }
+  send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'the void', wep });
 }
 
 function onHit(victim, msg) {
   if (!claimBullet(msg.bid)) return;
-  if (msg.wep === 'drone') {
-    const W = worlds[msg.w];
-    const d = W?.drones.get(msg.drone);
-    if (!d) return;
-    W.drones.delete(d.id);
-    broadcast({ t: 'pop', w: W.key, m: Array.from(d.M) });
-    return damage(victim, DRONE.dmg, null, 'drone');
-  }
   damage(victim, clampDmg(msg.wep, msg.dmg), players.get(msg.by) || null, msg.wep);
 }
 
 function onNpcHit(shooter, msg) {
   if (!claimBullet(msg.bid)) return;
-  if (msg.kind === 'bot') {
-    const b = players.get(msg.id);
-    if (b?.bot && b.w === msg.w) damage(b, clampDmg(msg.wep, msg.dmg), shooter, msg.wep);
-    return;
-  }
-  if (msg.kind !== 'drone') return;
-  const W = worlds[msg.w];
-  const d = W?.drones.get(msg.id);
-  if (!d) return;
-  d.hp -= clampDmg(msg.wep, msg.dmg);
-  send(shooter.ws, { t: 'hc', kill: d.hp <= 0, npc: 'drone' });
-  if (d.hp > 0) return;
-  W.drones.delete(d.id);
-  shooter.score += 1;
-  broadcast({ t: 'pop', w: W.key, m: Array.from(d.M) });
-}
-
-// ---------------------------------------------------------------- drones
-
-function spawnDrone(W) {
-  const { sp, tiling, world } = W;
-  const here = inWorld(W.key).filter((p) => p.m);
-  let M;
-  for (let tries = 0; tries < 10; tries++) {
-    const t = tiling.tiles[Math.floor(Math.random() * tiling.tiles.length)];
-    M = mul(t.M, sp.rot(0, 2, Math.random() * 2 * Math.PI));
-    if (here.every((p) => sp.dist(pos(p.m), pos(M)) > 1.6 * world.scale)) break;
-  }
-  const id = nextDrone++;
-  W.drones.set(id, { id, M, hp: DRONE.hp, wander: 0 });
-}
-
-function tickDrones(W, dt) {
-  const here = inWorld(W.key);
-  if (!here.length) return void W.drones.clear();
-  const { sp, world } = W;
-  const want = Math.min(10, 2 + 2 * here.length);
-  W.spawnTimer -= dt;
-  if (W.drones.size < want && W.spawnTimer <= 0) {
-    spawnDrone(W);
-    W.spawnTimer = 1.5;
-  }
-  const targets = here.filter((p) => p.m && !p.dead);
-  for (const d of W.drones.values()) {
-    const dp = pos(d.M);
-    let aim = null, best = world.aggro;
-    for (const p of targets) {
-      const dd = sp.dist(dp, pos(p.m));
-      if (dd < best) { best = dd; aim = pos(p.m); }
-    }
-    if (sp.dist(dp, ORIGIN) > world.arenaR) aim = ORIGIN;
-    let turn;
-    if (aim) {
-      const q = sp.apply(sp.inv(d.M), aim);
-      turn = Math.max(-2.2 * dt, Math.min(2.2 * dt, Math.atan2(q[0], -q[2])));
-    } else {
-      d.wander += (Math.random() - 0.5) * 0.6;
-      d.wander *= 0.95;
-      turn = d.wander * dt;
-    }
-    d.M = sp.planeFix(mul(mul(d.M, sp.rot(0, 2, turn)), sp.trans(2, -DRONE.speed * world.scale * dt)));
-  }
+  if (msg.kind !== 'bot') return;
+  const b = players.get(msg.id);
+  if (b?.bot && b.w === msg.w) damage(b, clampDmg(msg.wep, msg.dmg), shooter, msg.wep);
 }
 
 // ---------------------------------------------------------------- bots + pickups
@@ -169,12 +101,10 @@ const bots = createBots({ worlds, players, broadcast, feed, damage, claimBullet,
 
 function tick(dt) {
   bots.tick(dt);
-  for (const W of Object.values(worlds)) tickDrones(W, dt);
   if (!players.size) return;
   broadcast({
     t: 'snap',
     p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m, pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
-    d: Object.fromEntries(Object.values(worlds).filter((W) => W.drones.size).map((W) => [W.key, [...W.drones.values()].map((d) => ({ id: d.id, m: Array.from(d.M) }))])),
     k: pickups.snapshot(),
   });
 }

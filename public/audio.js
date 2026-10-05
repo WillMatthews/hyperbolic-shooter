@@ -1,10 +1,10 @@
 // Synthesised audio (no assets): noise-buffer weapons, explosions, footsteps,
-// a drone hum and a per-world ambient bed, all mixed through a master gain and
+// a per-world ambient bed, all mixed through a master gain and
 // a compressor. Nothing is created until the first user gesture (browsers keep
 // an AudioContext suspended until then), and every call is wrapped so a missing
 // or blocked AudioContext never breaks the game.
 
-let actx = null, master = null, bus = null, ambBus = null, noiseBuf = null, hum = null;
+let actx = null, master = null, bus = null, ambBus = null, noiseBuf = null;
 export let volume = 1;
 let worldKey = null, bed = null;
 
@@ -198,32 +198,6 @@ export function feet(moved, y, vy) {
   if (stride > 0.55) { stride = 0; sfx('step', 0.4 + Math.random() * 0.15, (Math.random() - 0.5) * 0.2); }
 }
 
-// Continuous drone hum: vol 0..1 from the nearest drone, pan toward it.
-export function droneHum(vol, pan = 0) {
-  try {
-    if (!live()) return;
-    if (!hum) {
-      const g = actx.createGain(), p = actx.createStereoPanner(), f = actx.createBiquadFilter(), lfo = actx.createOscillator(), lg = actx.createGain();
-      f.type = 'lowpass'; f.frequency.value = 420; f.Q.value = 4;
-      lfo.frequency.value = 7; lg.gain.value = 90;
-      lfo.connect(lg).connect(f.frequency);
-      lfo.start();
-      for (const fr of [58, 58.7, 116.4]) {
-        const o = actx.createOscillator();
-        o.type = 'sawtooth'; o.frequency.value = fr;
-        o.connect(f);
-        o.start();
-      }
-      g.gain.value = 0;
-      f.connect(g).connect(p).connect(bus);
-      hum = { g, p };
-    }
-    const t = actx.currentTime;
-    hum.g.gain.setTargetAtTime(0.22 * Math.min(1, vol), t, 0.1);
-    hum.p.pan.setTargetAtTime(Math.max(-1, Math.min(1, pan)), t, 0.1);
-  } catch { /* audio is optional */ }
-}
-
 // ---------------------------------------------------------------- ambience
 
 // Per-world beds: detuned oscillators + filtered noise. Eerie (H), airy (E), warm (S).
@@ -282,4 +256,4 @@ export function setAmbience(key, force = false) {
 }
 
 // debugging: the live graph state
-export const audioDebug = () => ({ state: actx?.state ?? 'none', world: worldKey, bed: bed?.key, bedGain: bed?.g.gain.value, master: master?.gain.value, hum: hum?.g.gain.value });
+export const audioDebug = () => ({ state: actx?.state ?? 'none', world: worldKey, bed: bed?.key, bedGain: bed?.g.gain.value, master: master?.gain.value });

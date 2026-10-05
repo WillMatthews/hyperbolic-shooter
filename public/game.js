@@ -1,8 +1,8 @@
 import { WORLDS, ORIGIN, walkable, solidAt, mul, pos, fmtK } from './geom.js';
-import { WEAPONS, DRONE } from './shared.js';
+import { WEAPONS } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { getWorld } from './world.js';
-import { sfx, sfxAt, spatial, setVolume, setAmbience, feet, droneHum } from './audio.js';
+import { sfx, sfxAt, setVolume, setAmbience, feet } from './audio.js';
 import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil } from './weapons.js';
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
 import { drawSky } from './sky.js';
@@ -22,7 +22,6 @@ let view = null;
 let me = null;
 let myId = 0, myColor = '#ffcc33', myName = 'anon';
 const remotes = new Map();                  // id → remote player (human or bot)
-const drones = new Map();                   // world key → Map(id → drone)
 let bullets = [];                           // {w, B, age, owner, bid, rgb, wep}
 let sparks = [];                            // {w, B, age, life, v, rgb}
 let pickups = {};                           // world key → [available, …]
@@ -34,13 +33,11 @@ let death = null;                           // death cam: {M, y, by, yaw, pitch}
 let protT = 0;                              // spawn protection left
 let localHitT = 0;                          // last local hit marker (dedupes the server's 'hc')
 
-const worldDrones = (key) => drones.get(key) || drones.set(key, new Map()).get(key);
 
 function enterWorld(key, M) {
   view = getWorld(key);
   me.w = key;
   me.M = M || view.randomSpawn();
-  me.hurt.clear();
   $('world-label').innerHTML = `<b>${view.W.name}</b> &nbsp; K = ${fmtK(view.W)}`;
   document.body.style.background = `rgb(${view.W.sky.map((x) => x * 255).join(',')})`;
   setAmbience(key);
@@ -48,7 +45,7 @@ function enterWorld(key, M) {
 }
 
 function newPlayer(key) {
-  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'rifle', hurt: new Set(), dead: false, deadT: 0 };
+  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'rifle', dead: false, deadT: 0 };
   bullets = []; sparks = [];
   enterWorld(key);
 }
@@ -70,9 +67,8 @@ function die(msg) {
   me.dead = true; me.deadT = DEATH_T; firing = false;
   const r = remotes.get(msg.by);
   death = { M: me.M.slice(), y: me.y, by: msg.by, yaw: 0, pitch: 0.6, back: 0 };
-  const self = msg.by === myId, drone = msg.wep === 'drone';
-  hud.showDeath(drone ? 'RAMMED BY A DRONE' : self ? 'YOU FRAGGED YOURSELF' : `FRAGGED BY ${(r?.name || msg.byName || '?').toUpperCase()}`,
-    drone ? '' : `— ${hud.wepName(msg.wep)} —`);
+  const self = msg.by === myId;
+  hud.showDeath(self ? 'YOU FRAGGED YOURSELF' : `FRAGGED BY ${(r?.name || msg.byName || '?').toUpperCase()}`, `— ${hud.wepName(msg.wep)} —`);
 }
 
 // Report damage to myself (victims self-report). from: world point it came
@@ -132,17 +128,6 @@ function onMsg(msg) {
         if (!r.M && r.target) r.M = r.target.slice();
       }
       for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
-      for (const [key, list] of Object.entries(msg.d)) {
-        const map = worldDrones(key), dseen = new Set();
-        for (const d of list) {
-          dseen.add(d.id);
-          let o = map.get(d.id);
-          if (!o) map.set(d.id, (o = { M: Float64Array.from(d.m), spin: Math.random() * 6 }));
-          o.target = Float64Array.from(d.m);
-        }
-        for (const id of map.keys()) if (!dseen.has(id)) map.delete(id);
-      }
-      for (const key of drones.keys()) if (!(key in msg.d)) drones.delete(key);
       const had = pickups[me.w];
       pickups = msg.k || {};
       had?.forEach((up, i) => up && pickups[me.w]?.[i] === false && hear('pickup', me.w, pos(view.L.pickups[i].M), 0.7));
@@ -161,10 +146,6 @@ function onMsg(msg) {
       break;
     case 'gone':
       bullets = bullets.filter((b) => b.bid !== msg.bid);
-      break;
-    case 'pop':
-      explode(msg.w, Float64Array.from(msg.m), [1, 0.4, 0.5]);
-      hear('pop', msg.w, getWorld(msg.w).sp.lift(pos(msg.m), DRONE.height * getWorld(msg.w).W.scale));
       break;
     case 'died':
       die(msg);
@@ -258,7 +239,7 @@ const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
 function explode(w, M, rgb, n = 18) {
   const v = getWorld(w), sp = v.sp;
   for (let i = 0; i < n; i++) {
-    const S = mul(mul(mul(M, sp.trans(1, DRONE.height * v.W.scale)), sp.rot(0, 2, Math.random() * 6.3)), sp.rot(1, 2, Math.random() * 3 - 1.5));
+    const S = mul(mul(mul(M, sp.trans(1, v.dim.body)), sp.rot(0, 2, Math.random() * 6.3)), sp.rot(1, 2, Math.random() * 3 - 1.5));
     sparks.push({ w, B: S, age: 0, life: 0.4 + Math.random() * 0.4, v: (1 + Math.random() * 2) * v.W.scale, rgb });
   }
 }
@@ -320,13 +301,8 @@ function update(dt) {
     if (me.y === 0) me.vy = Math.max(0, me.vy);
   }
   feet(me.w === w0 && !me.dead ? sp.dist(p0, pos(me.M)) / view.W.scale : 0, me.y, me.vy);
-  updateHum();
 
   for (const r of remotes.values()) if (r.M) approach(getWorld(r.w).sp, r, dt * 12, getWorld(r.w).W.scale);
-  for (const [key, map] of drones) {
-    const v = getWorld(key);
-    for (const dr of map.values()) { approach(v.sp, dr, dt * 10, v.W.scale); dr.spin += dt * 2; }
-  }
 
   const myC = centerOf(view, me.M, me.y);
   for (const b of bullets) {
@@ -342,16 +318,7 @@ function update(dt) {
       continue;
     }
     if (b.owner === myId) {
-      for (const [id, dr] of worldDrones(b.w))
-        if (bsp.dist(bp, bsp.lift(pos(dr.M), DRONE.height * sc)) < DRONE.radius * sc) {
-          net({ t: 'npc', kind: 'drone', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
-          b.dead = true;
-          explode(b.w, dr.M, [1, 0.9, 0.5], 6);
-          hitMark();
-          break;
-        }
-      if (!b.dead)
-        for (const [id, r] of remotes)
+      for (const [id, r] of remotes)
           if (r.bot && !r.dead && r.M && r.w === b.w && bsp.dist(bp, centerOf(v, r.M, r.y)) < v.dim.hitR) {
             net({ t: 'npc', kind: 'bot', id, w: b.w, wep: b.wep, dmg: wep.dmg, bid: b.bid });
             b.dead = true;
@@ -364,11 +331,6 @@ function update(dt) {
       b.dead = true;
   }
   bullets = bullets.filter((b) => !b.dead && b.age < (WEAPONS[b.wep] || WEAPONS.rifle).life);
-
-  for (const [id, dr] of worldDrones(me.w))
-    if (!me.hurt.has(id) && sp.dist(sp.lift(pos(dr.M), DRONE.height * view.W.scale), myC) < (DRONE.radius + 0.05) * view.W.scale &&
-        takeHit({ t: 'hit', wep: 'drone', drone: id, w: me.w }, pos(dr.M), 0.8))
-      me.hurt.add(id);
 
   pickT -= dt;
   const pk = me.hp < 100 && pickT <= 0 && !me.dead ? view.pickupNear(pickups[me.w], me.M) : -1;
@@ -386,17 +348,6 @@ function update(dt) {
 }
 let netT = 0;
 
-// drone hum follows the nearest drone (curvature-aware falloff, see audio.js)
-function updateHum() {
-  const sp = view.sp, Vc = sp.inv(camera());
-  let best = null;
-  for (const dr of worldDrones(me.w).values()) {
-    const s = spatial(sp, Vc, sp.lift(pos(dr.M), DRONE.height * view.W.scale), view.W.scale);
-    if (!best || s.vol > best.vol) best = s;
-  }
-  droneHum(best ? best.vol : 0, best?.pan);
-}
-
 // ---------------------------------------------------------------- draw
 
 // Draw everything in world v as seen through view matrix V.
@@ -409,10 +360,6 @@ function renderWorld(v, V, sign, clip = null) {
   for (const r of remotes.values())
     if (r.M && r.w === v.key && !r.dead) draw(m.avatar, mul(r.M, sp.trans(1, r.y)), r.rgb);
   if (sign < 0 && v === view && !clip && !me.dead) draw(m.avatar, mul(me.M, sp.trans(1, me.y)), hexRGB(myColor));
-  for (const d of worldDrones(v.key).values()) {
-    const bob = Math.sin(d.spin * 1.7) * 0.02 * sc;
-    draw(m.drone, mul(mul(d.M, sp.trans(1, DRONE.height * sc + bob)), sp.rot(0, 2, d.spin)), WHITE);
-  }
   v.drawPickups(pickups[v.key], performance.now() / 1000);
   for (const b of bullets) if (b.w === v.key) draw(m.bullet, b.B, b.rgb, { glow: 1 });
   for (const s of sparks) if (s.w === v.key) draw(m.bullet, s.B, s.rgb, { glow: 1 });
@@ -478,7 +425,6 @@ function drawMinimap() {
   minimapPortals(mm, view, toS);
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
   for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) dot(pos(s.M), '#5cff8a', 3.5);
-  for (const d of worldDrones(me.w).values()) dot(pos(d.M), '#ff4d6d', 3);
   for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
   mm.restore();
   mm.fillStyle = myColor;
@@ -574,7 +520,7 @@ else {
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
-    remotes, worldDrones, net, camera, centerOf, flash, explode, takeHit, hitMark,
+    remotes, net, camera, centerOf, flash, explode, takeHit, hitMark,
   });
   refreshMenu(start);
   const auto = new URLSearchParams(location.search).get('world');
@@ -583,5 +529,5 @@ else {
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, drones, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };

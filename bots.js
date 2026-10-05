@@ -1,22 +1,21 @@
 // Server-side bots. They live in `players` like humans (ws = null), walk with
 // the same collision test and fire rifle bullets that every client simulates,
 // so humans self-report bot hits exactly as they do human ones. Bullets from
-// bots that hit other bots or drones have no client owner, so the server
-// simulates those itself. Drones ramming bots is also checked here.
+// bots that hit other bots have no client owner, so the server simulates
+// those itself.
 //
-// Each bot picks the nearest threat (players weighted over drones), leads it
+// Each bot picks the nearest opponent, leads it
 // from its observed velocity, holds fire while scenery blocks the geodesic to
 // it, and has its own skill (reaction time, aim noise, strafe rhythm).
 
 import { ORIGIN, mul, pos, walkable, solidAt } from './public/geom.js';
-import { PLAYER, WEAPONS, DRONE, BOT_NAMES } from './public/shared.js';
+import { PLAYER, WEAPONS, BOT_NAMES } from './public/shared.js';
 
 const RIFLE = WEAPONS.rifle;
 const MIN_PEOPLE = 3;      // humans + bots per occupied world
 const RESPAWN = 2;         // s
 const NEAR = 1, FAR = 1.6; // preferred range band, player units
 const TURN = 3.2;          // rad/s
-const DRONE_BIAS = 1.6;    // a drone counts as this much farther away than a player
 const STICKY = 0.75;       // current target's distance multiplier when re-choosing
 const LOS_EVERY = 0.12;    // s between line-of-sight checks
 const LEAD = process.env.HYPO_BOT_LEAD !== '0'; // A/B switch for tests
@@ -26,14 +25,13 @@ const clamp = (x, a) => Math.max(-a, Math.min(a, x));
 export function createBots({ worlds, players, broadcast, feed, damage, claimBullet, pickups, newId, colors }) {
   let shots = []; // bot bullets: {w, B, age, owner, bid}
   let seq = 0;
-  const stats = { shots: 0, losBlocked: 0, droneShots: 0, droneKills: 0 };
+  const stats = { shots: 0, losBlocked: 0 };
 
   const spawnFrame = (W) => {
     const s = W.layout.spawns, t = s[Math.floor(Math.random() * s.length)];
     return W.sp.planeFix(mul(t.M, W.sp.rot(0, 2, rand(0, 2 * Math.PI))));
   };
   const centre = (W, p) => W.sp.lift(pos(p.m), (p.y || 0) + PLAYER.body * W.world.scale);
-  const droneAt = (W, d) => W.sp.lift(pos(d.M), DRONE.height * W.world.scale);
 
   // 0 = rookie, 1 = sharp; everything else follows from it with some jitter
   function skillOf() {
@@ -79,7 +77,7 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
     }
   }
 
-  function fire(b, W, yaw, pitch, drone) {
+  function fire(b, W, yaw, pitch) {
     const { sp } = W, sc = W.world.scale, a = b.skill.noise;
     const n = () => rand(0.5, 1) * a * (Math.random() < 0.5 ? -1 : 1);
     const E = mul(mul(mul(b.M, sp.trans(1, PLAYER.eye * sc)), sp.rot(0, 2, yaw + n())), sp.rot(1, 2, pitch + n()));
@@ -88,21 +86,20 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
     shots.push({ w: b.w, B, age: 0, owner: b.id, bid: `${bid}.0` });
     broadcast({ t: 'shot', id: b.id, w: b.w, wep: 'rifle', frames: [Array.from(B)], bid });
     stats.shots++;
-    if (drone) stats.droneShots++;
   }
 
-  // Nearest threat in b's world: players and bots, or drones (counted DRONE_BIAS
-  // farther). The current target counts STICKY nearer so bots don't flicker.
+  // Nearest opponent in b's world. The current target counts STICKY nearer so
+  // bots don't flicker between targets.
   function pickTarget(b, W, here) {
     let best = null, bd = W.world.aggro;
     const skip = (key) => b.ignore && b.ignore.key === key && b.ignore.until > 0;
-    const consider = (key, d, at, drone) => {
+    for (const p of players.values()) {
+      if (p === b || p.w !== b.w || p.dead || !p.m) continue;
+      const key = `p${p.id}`;
+      let d = W.sp.dist(here, pos(p.m));
       if (key === b.tgt) d *= STICKY;
-      if (d < bd && !skip(key)) { bd = d; best = { key, at, drone }; }
-    };
-    for (const p of players.values())
-      if (p !== b && p.w === b.w && !p.dead && p.m) consider(`p${p.id}`, W.sp.dist(here, pos(p.m)), centre(W, p), false);
-    for (const d of W.drones.values()) consider(`d${d.id}`, W.sp.dist(here, pos(d.M)) * DRONE_BIAS, droneAt(W, d), true);
+      if (d < bd && !skip(key)) { bd = d; best = { key, at: centre(W, p) }; }
+    }
     return best;
   }
 
@@ -180,7 +177,7 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
       const best = Math.hypot(...c);
       if (b.los) {
         b.blockedT = 0;
-        fwd = tgt.drone ? 0 : best > FAR * sc ? 1 : best < NEAR * sc ? -1 : 0;
+        fwd = best > FAR * sc ? 1 : best < NEAR * sc ? -1 : 0;
       } else {
         // blocked: advance and strafe harder to get round the obstacle; give up after a while
         fwd = 1;
@@ -222,13 +219,13 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
       if (!b.los || !shotClear()) { stats.losBlocked++; b.fireT = 0.2; }
       else {
         b.fireT = rand(0.45, 0.95) * sk.rate;
-        fire(b, W, yaw, pitch, tgt.drone);
+        fire(b, W, yaw, pitch);
       }
     }
     if (b.hp < PLAYER.maxHp) W.layout.pickups.forEach((s) => pickups.take(b, s.id));
   }
 
-  // bot bullets vs bots and drones (humans self-report theirs); substeps keep fast bullets from tunnelling
+  // bot bullets vs bots (humans self-report theirs); substeps keep fast bullets from tunnelling
   function tickShots(dt) {
     const n = 4, h = dt / n;
     for (const s of shots) {
@@ -246,36 +243,9 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
           if (claimBullet(s.bid)) damage(v, RIFLE.dmg, players.get(s.owner) || null, 'rifle');
           break;
         }
-        if (s.dead) break;
-        for (const d of W.drones.values()) {
-          if (!(sp.dist(bp, droneAt(W, d)) < DRONE.radius * sc)) continue;
-          s.dead = true;
-          if (!claimBullet(s.bid) || (d.hp -= RIFLE.dmg) > 0) break;
-          W.drones.delete(d.id);
-          stats.droneKills++;
-          const owner = players.get(s.owner);
-          if (owner) owner.score += 1;
-          broadcast({ t: 'pop', w: W.key, m: Array.from(d.M) });
-          break;
-        }
       }
     }
     shots = shots.filter((s) => !s.dead && s.age < RIFLE.life);
-  }
-
-  // drones ram bots the way clients report rams on themselves
-  function ram(W) {
-    const sc = W.world.scale;
-    for (const d of W.drones.values()) {
-      const dp = W.sp.lift(pos(d.M), DRONE.height * sc);
-      for (const b of players.values()) {
-        if (!b.bot || b.dead || b.w !== W.key || W.sp.dist(dp, centre(W, b)) >= (DRONE.radius + 0.05) * sc) continue;
-        W.drones.delete(d.id);
-        broadcast({ t: 'pop', w: W.key, m: Array.from(d.M) });
-        damage(b, DRONE.dmg, null, 'drone');
-        break;
-      }
-    }
   }
 
   if (process.env.HYPO_BOT_STATS) setInterval(() => console.log('bots', JSON.stringify(stats)), 5000).unref();
@@ -286,7 +256,6 @@ export function createBots({ worlds, players, broadcast, feed, damage, claimBull
       populate();
       for (const b of players.values()) if (b.bot) think(b, worlds[b.w], dt);
       tickShots(dt);
-      for (const W of Object.values(worlds)) ram(W);
     },
     // called by damage() when a bot's hp runs out
     died(b) {

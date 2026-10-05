@@ -70,17 +70,6 @@ export class WorldView {
     avatar.box(-0.045, 0.045, 0.24, 0.28, -0.062, -0.05, [0.08, 0.08, 0.1]);
     avatar.box(0.06, 0.09, 0.13, 0.16, -0.22, -0.02, [0.25, 0.25, 0.28]);
 
-    const drone = new Builder(sp, sc);
-    const ax = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].map((v) => v.map((x) => x * 0.08));
-    for (const sx of [0, 1]) for (const sy of [2, 3]) for (const sz of [4, 5]) {
-      const a = ax[sx], b = ax[sy], c = ax[sz];
-      const tip = [0, 1, 2].map((k) => (a[k] + b[k] + c[k]) * 1.25);
-      drone.flatTri(a, b, c, [0.9, 0.15, 0.3], [0, 0, 0]);
-      drone.flatTri(a, b, tip, [1, 0.35, 0.5], [0, 0, 0]);
-      drone.flatTri(b, c, tip, [1, 0.35, 0.5], [0, 0, 0]);
-      drone.flatTri(c, a, tip, [1, 0.35, 0.5], [0, 0, 0]);
-    }
-
     // health orb: glowing green sphere pierced by a bright white cross
     const orb = new Builder(sp, sc);
     const R = 0.07, NLAT = 7, NLON = 12;
@@ -128,7 +117,7 @@ export class WorldView {
 
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
-      avatar: avatar.mesh(), drone: drone.mesh(), bullet: bullet.mesh(), orb: orb.mesh(),
+      avatar: avatar.mesh(), bullet: bullet.mesh(), orb: orb.mesh(),
       arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),
     };

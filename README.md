@@ -24,7 +24,7 @@ Three rooms, one per geometry:
 | 1 | **Pulse Rifle** | fast single bolts; in spherical space they lap the universe and can hit you in the back |
 | 2 | **Geodesic Scatter** | 9 pellets in a cone. In hyperbolic space the cone opens exponentially (useless at range); in spherical space the pellets re-focus at the antipode and converge back on you about a second later |
 | 3 | **Horizon Rocket** | slow, splash damage falling off with geodesic distance. The splash is a true geodesic ball. Your own blast does half damage and kicks you upward (rocket jump). In spherical space a missed rocket comes home |
-| 4 | **Geodesic Lance** | hitscan beam along the view geodesic that pierces players and drones; stopped by the floor and the arena walls. In spherical space it is cut just short of a full lap so it misses its owner |
+| 4 | **Geodesic Lance** | hitscan beam along the view geodesic that pierces players; stopped by the floor and the arena walls. In spherical space it is cut just short of a full lap so it misses its owner |
 
 Rockets are detonated by their shooter (`boom`), and each client computes its own splash. Lance shots are broadcast as a ray frame (`rail`), and each victim measures its distance to the ray. The server clamps every reported hit to the weapon's damage and dedupes by bullet id; splash and lance use one id per victim.
 
@@ -38,7 +38,7 @@ The menu has a **settings** panel (mouse sensitivity, field of view 60–110°, 
 
 - **Sky**: a gradient from the world's ground colour through the horizon (the fog colour, so distant geometry melts into it) to the zenith, oriented by the true floor normal at your eye, so in hyperbolic space the horizon tilts exactly as the floor does. Hyperbolic skies have faint stars, anchored to the world (radially transported frame) rather than the screen. Portal openings show the destination's sky.
 - **Hit markers**: a white X when your shot lands (the server confirms player hits with `hc`), red and larger on a kill. The crosshair blooms when you fire.
-- **Damage direction**: a red arc round the crosshair points at whoever hurt you (or the blast, or the drone) and fades over a second.
+- **Damage direction**: a red arc round the crosshair points at whoever hurt you (or the blast) and fades over a second.
 - **Death cam**: when fragged you see "FRAGGED BY *name* — *weapon*" for 2.5 s from above and behind where you fell, turned towards your killer if they are in the same world. You are hidden from others (`dead` in your state) and get one second of spawn protection afterwards (cyan tint).
 - Name tags and portal labels hide when far away or behind scenery (the sight line is sampled against the scenery every 0.1 units).
 
@@ -49,25 +49,25 @@ The menu has a **settings** panel (mouse sensitivity, field of view 60–110°, 
 - `public/sky.js` — the sky pass. `public/hud.js` — crosshair, hit markers, damage arcs, HP, kill feed, scoreboard, death screen, label occlusion. `public/menu.js` — world cards and settings.
 - `public/game.js` — WebGL2 renderer. After the view isometry a vertex's visual direction is its xyz, so geodesics through the eye project as straight lines in all three geometries; depth is true geodesic distance. Spherical space is drawn twice (short and long way round). Objects are modelled in Fermi coordinates so "vertical" walls stay perpendicular to the floor.
 - `bots.js` — server-side bots (see below). `pickups.js` — health-pickup availability.
-- `server.js` — static files + WebSocket rooms. Clients own their movement, victims report hits (first report per bullet wins), the server runs drones and score at 20 Hz.
+- `server.js` — static files + WebSocket rooms. Clients own their movement, victims report hits (first report per bullet wins), the server runs bots and score at 20 Hz.
 
 Trust model is "friends on a LAN": clients are not validated beyond shape checks.
 
 ## Bots and pickups
 
 - **Bots** fill any world that has a human up to three combatants (one human → two bots) and leave when the humans do. They live in the player list (`bot: true`, no socket), so they show up in snapshots, the scoreboard and the kill feed like anyone else.
-- Each 20 Hz tick a bot targets the nearest threat in its world: players, bots, or drones (a drone counts 1.6× farther away, so players are preferred; the current target counts 0.75× nearer so bots don't flicker between targets). It turns toward it, strafes (switching when `walkable` blocks it) and holds 1–1.6 units of range; with nobody in range it wanders.
+- Each 20 Hz tick a bot targets the nearest threat in its world: players or other bots (the current target counts 0.75× nearer so bots don't flicker between targets). It turns toward it, strafes (switching when `walkable` blocks it) and holds 1–1.6 units of range; with nobody in range it wanders.
 - **Aim**: along the true geodesic, leading moving targets. The target's last two positions are taken into the bot's current eye frame with `log`; geodesics from the eye are straight lines there, so extrapolating that velocity by the bullet's flight time gives the right angular lead. Aim noise stays.
 - **Line of sight**: before firing, the bot samples the geodesic to its target (and the led aim line) against `solidAt`; if scenery is in the way it holds fire and advances/strafes instead, giving up on a target after 2.5 s blocked.
 - **Skill**: each bot rolls its own reaction time (0.25–0.75 s before the first shot at a new target), aim noise, strafe rhythm, fire rate and lead accuracy.
-- Hits: humans self-report bot bullets as usual (`by` = bot id, so bots score). A human's client reports its own bullets hitting a bot as `{t:'npc', kind:'bot'}`. Bot bullets hitting bots or drones have no owning client, so the server simulates those itself (a drone kill scores 1, same as for humans); drones ram bots server-side. A dead bot is sent with `dead: true` for 2 s, then respawns.
-- Debug knobs: `HYPO_BOT_STATS=1` logs shots / line-of-sight holds / drone kills every 5 s; `HYPO_BOT_LEAD=0` turns leading off.
+- Hits: humans self-report bot bullets as usual (`by` = bot id, so bots score). A human's client reports its own bullets hitting a bot as `{t:'npc', kind:'bot'}`. Bot bullets hitting bots have no owning client, so the server simulates those itself. A dead bot is sent with `dead: true` for 2 s, then respawns.
+- Debug knobs: `HYPO_BOT_STATS=1` logs shots / line-of-sight holds every 5 s; `HYPO_BOT_LEAD=0` turns leading off.
 - **Health pickups**: glowing green orbs at each world's layout pickup sites (also on the minimap). Walk into one below full health to heal 40 (max 100); it comes back after 15 s. Availability is in the snapshot as `k: {world: [bool…]}`; the client asks with `{t:'pickup'}`, the server checks distance and replies `picked`. Bots grab orbs they happen to walk over.
 
 ## Audio
 
 Everything is synthesised in `public/audio.js` (no asset files): filtered noise bursts plus a pitched body per weapon, a low boom with a sub thump for rockets, a resonant zap for the lance, soft UI blips. All sounds go through a master gain (`setVolume`) and a compressor, with a short feedback-delay room. The AudioContext is only created on the first click or key press.
 
-- **Spatial**: world-positioned sounds (shots, explosions, drone pops, pickups taken by others, portal whooshes, the drone hum) pan by their camera-space direction and fade with geodesic distance. The falloff follows the area of the wavefront sphere: intensity ∝ 1/sinh²d in hyperbolic space (exponential; distant fights go quiet fast), 1/d² in euclidean, 1/sin²d in spherical, where a sound gets *louder* again near its antipode because it refocuses there, like light. Clamped to 1 near the source, with a 0.03 floor.
+- **Spatial**: world-positioned sounds (shots, explosions, pickups taken by others, portal whooshes) pan by their camera-space direction and fade with geodesic distance. The falloff follows the area of the wavefront sphere: intensity ∝ 1/sinh²d in hyperbolic space (exponential; distant fights go quiet fast), 1/d² in euclidean, 1/sin²d in spherical, where a sound gets *louder* again near its antipode because it refocuses there, like light. Clamped to 1 near the source, with a 0.03 floor.
 - **Ambience**: a per-world bed of detuned oscillators and filtered noise (eerie in H/H4, airy in E, warm in S/S1), crossfaded over 1.5 s on every world change.
-- **Movement**: footstep ticks whose rate follows walking speed, a landing thud scaled by fall speed, and a drone hum that follows the nearest drone.
+- **Movement**: footstep ticks whose rate follows walking speed, and a landing thud scaled by fall speed.

@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 const fx = $('hudfx'), ctx = fx.getContext('2d');
 
-export const wepName = (k) => WEAPONS[k]?.name || (k === 'drone' ? 'Drone' : String(k || ''));
+export const wepName = (k) => WEAPONS[k]?.name || String(k || '');
 
 // ---------------------------------------------------------------- overlay
 

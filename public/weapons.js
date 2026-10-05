@@ -3,12 +3,12 @@
 // state through initWeapons(ctx); everything here reads it via G.
 //
 // Hits follow the game's trust model: victims test themselves, shooters test
-// drones. Rockets are detonated by their shooter ('boom'); each client then
+// bots (which live on the server). Rockets are detonated by their shooter ('boom'); each client then
 // works out its own splash. The lance is hitscan ('rail'); each victim tests
 // its distance to the ray.
 
 import { ident, mul, pos, solidAt, insideArena, WALL_H } from './geom.js';
-import { WEAPONS, WEAPON_ORDER, DRONE } from './shared.js';
+import { WEAPONS, WEAPON_ORDER } from './shared.js';
 import { gl, Builder, beginPass, draw } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt } from './audio.js';
@@ -127,7 +127,6 @@ export function stepRocket(b, dt) {
   if (b.owner !== G.myId) { if (solid) b.dead = true; return; }
   const near = (c, r) => sp.dist(bp, c) < r + 0.06 * sc;
   let at = solid ? prev : b.age >= wep.life ? bp : null;
-  if (!at) for (const dr of G.worldDrones(b.w).values()) if (near(sp.lift(pos(dr.M), DRONE.height * sc), DRONE.radius * sc)) { at = bp; break; }
   if (!at) for (const r of G.remotes.values())
     if (r.M && r.w === b.w && !r.dead && near(G.centerOf(v, r.M, r.y), v.dim.hitR)) { at = bp; break; }
   if (!at && b.w === G.me.w && b.age > 0.4 && near(myCenter(), v.dim.hitR)) at = bp;
@@ -156,13 +155,6 @@ function onBoom(msg) {
     G.takeHit({ t: 'hit', by: msg.id, wep: 'rocket', dmg: Math.round(WEAPONS.rocket.dmg * f * (mine ? SELF_SPLASH : 1)), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
     if (mine) me.vy = Math.max(0, me.vy) + 2.4 * v.dim.jump * f;
   }
-  if (mine)
-    for (const [id, dr] of G.worldDrones(msg.w)) {
-      const dd = sp.dist(p, sp.lift(pos(dr.M), DRONE.height * sc));
-      if (dd >= R + DRONE.radius * sc) continue;
-      G.hitMark();
-      G.net({ t: 'npc', kind: 'drone', id, w: msg.w, wep: 'rocket', dmg: Math.round(WEAPONS.rocket.dmg * Math.min(1, 1 - (dd - DRONE.radius * sc) / R)), bid: `${msg.bid}:d${id}` });
-    }
   // bots live on the server and can't take splash themselves: their victims' shooter reports it
   if (mine)
     for (const [id, r] of G.remotes) {
@@ -220,12 +212,6 @@ function onRail(msg) {
   beams.push({ w: msg.w, frames, age: 0, rgb: rgbOf(msg.id) });
   if (msg.w === me.w) sfxAt('rail', sp, sp.inv(G.camera()), pos(B), sc);
   if (msg.id === G.myId) {
-    for (const [id, dr] of G.worldDrones(msg.w))
-      if (onRay(sp, B, len, sp.lift(pos(dr.M), DRONE.height * sc), DRONE.radius * sc)) {
-        G.hitMark();
-        G.net({ t: 'npc', kind: 'drone', id, w: msg.w, wep: 'rail', dmg: WEAPONS.rail.dmg, bid: `${msg.bid}:d${id}` });
-        G.explode(msg.w, dr.M, [0.6, 0.95, 1], 8);
-      }
     for (const [id, r] of G.remotes)
       if (r.bot && !r.dead && r.M && r.w === msg.w && onRay(sp, B, len, G.centerOf(v, r.M, r.y), v.dim.hitR)) {
         G.hitMark();

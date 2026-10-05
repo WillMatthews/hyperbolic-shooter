@@ -14,8 +14,7 @@ export const WEAPONS = {
   rail: { slot: 4, name: 'Geodesic Lance', cooldown: 1.6, dmg: 85, hitscan: true, range: 14 },
 };
 export const WEAPON_ORDER = ['rifle', 'scatter', 'rocket', 'rail'];
-export const DRONE = { hp: 60, dmg: 20, speed: 0.75, height: 0.22, radius: 0.2 };
-export const MAX_DMG = { ...Object.fromEntries(Object.entries(WEAPONS).map(([k, w]) => [k, w.dmg])), drone: DRONE.dmg };
+export const MAX_DMG = Object.fromEntries(Object.entries(WEAPONS).map(([k, w]) => [k, w.dmg]));
 
 // Portal ring: each world links to the next and the previous one.
 export const RING = ['E', 'H', 'H4', 'S1', 'S'];
