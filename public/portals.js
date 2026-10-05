@@ -32,12 +32,13 @@ const tanS = (sp, d) => sp.S(d) / sp.C(d);
 
 // Did a point moving a → b (4-vectors in world v) pass through p's opening?
 // Local w > 0 keeps spherical antipodes out; q0/q3 is tan(Fermi x) in the plane.
-// Starting on the plane doesn't count, so an arrival exactly on the partner's
-// plane can't bounce straight back.
+// Ending on the plane counts; starting on it doesn't, so an arrival exactly on
+// the partner's plane can't bounce straight back.
 function crossed(v, p, a, b) {
   const sp = v.sp, sc = v.W.scale;
   const qa = sp.apply(p.Pinv, a), qb = sp.apply(p.Pinv, b);
-  if (qa[3] <= 0 || qb[3] <= 0 || Math.abs(qa[2]) < 1e-7 || (qa[2] > 0) === (qb[2] > 0)) return false;
+  const side = (z) => (z > 1e-7 ? 1 : z < -1e-7 ? -1 : 0), sa = side(qa[2]);
+  if (qa[3] <= 0 || qb[3] <= 0 || !sa || side(qb[2]) === sa) return false;
   const h = sp.height(qb);
   return Math.abs(qb[0] / qb[3]) < tanS(sp, PORTAL.w * sc) && h > -0.01 * sc && h < PORTAL.h * sc;
 }
