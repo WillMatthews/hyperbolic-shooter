@@ -1,63 +1,68 @@
-// Weapons: switching, firing, rockets and splash, the rail lance, the
-// first-person view model and the weapon bar. game.js hands us its live
-// state through initWeapons(ctx); everything here reads it via G.
+// Weapons: the Quake arsenal (mg/sg/rl/lg/rg), switching, hitscan tracing,
+// rockets and splash, the first-person view models and the weapon bar.
+// game.js hands us its live state through initWeapons(ctx); everything here
+// reads it via G. Visual effects live in fx.js.
 //
-// Hits follow the game's trust model: victims test themselves, shooters test
-// bots (which live on the server). Rockets are detonated by their shooter ('boom'); each client then
-// works out its own splash. The lance is hitscan ('rail'); each victim tests
-// its distance to the ray.
+// Trust model: hitscan is shooter-side. The shooter traces each pellet's
+// geodesic against the scenery and every player it can see, and sends one
+// 'fire' naming who it hit; the server validates, applies the damage and
+// relays the rays to everyone else for visuals. Rockets are detonated by their
+// shooter ('boom'); each client then works out its own splash and knockback.
 
-import { ident, mul, pos, solidAt, insideArena, WALL_H } from './geom.js';
-import { WEAPONS, WEAPON_ORDER } from './shared.js';
+import { ident, mul, pos, solidAt, TOWER_H } from './geom.js';
+import { ARSENAL, ARSENAL_ORDER } from './shared.js';
 import { gl, Builder, beginPass, draw } from './render.js';
 import { getWorld } from './world.js';
-import { sfx, sfxAt } from './audio.js';
+import { sfx, sfxAt, loop } from './audio.js';
+import * as fx from './fx.js';
 
 const WHITE = [1, 1, 1];
 const IDENT = ident();
 const TAU = 2 * Math.PI;
 const hexRGB = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
 
-const SWITCH_T = 0.2;   // weapon raise time
-const BEAM_LIFE = 0.4;
+const SWITCH_T = 0.2;    // weapon raise time
 const BOOM_LIFE = 0.45;
 const SELF_SPLASH = 0.5; // own rockets hurt half as much (rocket jumps)
-const SEG = 0.25;        // lance tube segment length, player units
+const HEAD = { y: 0.26, r: 0.075 }; // head sphere on top of the body sphere (player units)
+const MUZ = [0.05, -0.045, -0.12];  // muzzle offset from the eye, player units
+const LG_RGB = [0.45, 0.65, 1];
 
-// per-weapon look: gun colour, accent, muzzle z (player units, -z is forward)
+// per-weapon look: gun colour, accent, muzzle z (player units, -z is forward),
+// muzzle-flash colour/size/time, view kick
 const LOOK = {
-  rifle: { body: [0.36, 0.35, 0.42], acc: [1, 0.78, 0.3], tip: 0.18, fx: [1, 0.85, 0.45] },
-  scatter: { body: [0.44, 0.32, 0.27], acc: [1, 0.45, 0.25], tip: 0.152, fx: [1, 0.55, 0.25] },
-  rocket: { body: [0.32, 0.4, 0.3], acc: [1, 0.3, 0.2], tip: 0.177, fx: [1, 0.4, 0.15] },
-  rail: { body: [0.26, 0.29, 0.38], acc: [0.35, 0.95, 1], tip: 0.245, fx: [0.5, 0.95, 1] },
+  mg: { body: [0.36, 0.35, 0.42], acc: [1, 0.78, 0.3], tip: 0.18, fx: [1, 0.85, 0.45], fs: 1, ft: 0.05, kick: 0.45 },
+  sg: { body: [0.44, 0.32, 0.27], acc: [1, 0.45, 0.25], tip: 0.152, fx: [1, 0.6, 0.25], fs: 1.8, ft: 0.08, kick: 1 },
+  rl: { body: [0.32, 0.4, 0.3], acc: [1, 0.3, 0.2], tip: 0.177, fx: [1, 0.45, 0.15], fs: 1.4, ft: 0.08, kick: 0.8 },
+  lg: { body: [0.3, 0.32, 0.4], acc: [0.55, 0.75, 1], tip: 0.17, fx: [0.6, 0.8, 1], fs: 0.8, ft: 0.06, kick: 0.12 },
+  rg: { body: [0.26, 0.29, 0.38], acc: [0.35, 0.95, 1], tip: 0.245, fx: [0.5, 0.95, 1], fs: 1.3, ft: 0.08, kick: 1 },
 };
 // where the view model sits (camera space, player units) and its yaw toward the crosshair
 const HOLD = { x: 0.078, y: -0.08, z: -0.2, yaw: -0.05 };
 const GS = 0.55; // view models are modelled big and shrunk to this scale
 
 let G = null;
-let seq = 0, lastWep = 'scatter', kick = 0, flashT = 0, swapT = 0, wheelT = 0;
+let seq = 0, lastWep = 'sg', kick = 0, flashT = 0, swapT = 0, wheelT = 0, lgT = 0, lgLen = 0;
 let bobPh = 0, walk = 0, swayX = 0, swayY = 0, lastPos = null, glowT = 0;
-const cd = Object.fromEntries(WEAPON_ORDER.map((k) => [k, 0]));
-let beams = []; // {w, frames, age, rgb}
-let booms = []; // {w, M, age, rgb}
+const cd = Object.fromEntries(ARSENAL_ORDER.map((k) => [k, 0]));
+let booms = []; // {w, M, age}
 
 export function initWeapons(ctx) {
   G = ctx;
   const bar = document.getElementById('weapons');
-  bar.innerHTML = WEAPON_ORDER.map((k) => `<div class="slot" data-k="${k}"><b>${WEAPONS[k].slot}</b> ${WEAPONS[k].name}<div class="cd"><i></i></div></div>`).join('');
+  bar.innerHTML = ARSENAL_ORDER.map((k) => `<div class="slot" data-k="${k}"><b>${ARSENAL[k].slot}</b> ${ARSENAL[k].name}<div class="cd"><i></i></div></div>`).join('');
   addEventListener('keydown', (e) => {
     if (!G.playing || e.repeat || document.activeElement?.tagName === 'INPUT') return;
     const n = /^Digit([1-9])$/.exec(e.code);
-    if (n && WEAPON_ORDER[n[1] - 1]) selectWeapon(WEAPON_ORDER[n[1] - 1]);
+    if (n && ARSENAL_ORDER[n[1] - 1]) selectWeapon(ARSENAL_ORDER[n[1] - 1]);
     else if (e.code === 'KeyQ') selectWeapon(lastWep);
   });
   addEventListener('wheel', (e) => {
     const now = performance.now();
-    if (!G.playing || !e.deltaY || now - wheelT < 120) return;
+    if (!G.playing || !e.deltaY || now - wheelT < 90) return;
     wheelT = now;
-    const n = WEAPON_ORDER.length, i = WEAPON_ORDER.indexOf(G.me.wep);
-    selectWeapon(WEAPON_ORDER[(i + Math.sign(e.deltaY) + n) % n]);
+    const n = ARSENAL_ORDER.length, i = ARSENAL_ORDER.indexOf(G.me.wep);
+    selectWeapon(ARSENAL_ORDER[(i + Math.sign(e.deltaY) + n) % n]);
   }, { passive: true });
   // the gun lags behind the mouse a little
   addEventListener('mousemove', (e) => {
@@ -67,12 +72,12 @@ export function initWeapons(ctx) {
   });
 }
 
-// crosshair bloom: 1 just after firing, decaying to 0
-export const recoil = () => kick;
+// crosshair bloom: just after firing, decaying to 0
+export const recoil = () => kick * 0.6;
 
 export function selectWeapon(key) {
   const me = G.me;
-  if (!me || !WEAPONS[key] || key === me.wep) return;
+  if (!me || !ARSENAL[key] || key === me.wep) return;
   lastWep = me.wep;
   me.wep = key;
   me.fireT = Math.max(cd[key], SWITCH_T);
@@ -81,160 +86,263 @@ export function selectWeapon(key) {
   sfx('swap', 0.5);
 }
 
+// ---------------------------------------------------------------- rays
+
+const rgbOf = (id) => (id === G.myId ? hexRGB(G.myColor) : G.remotes.get(id)?.rgb || WHITE);
+const rayPoint = fx.rayPoint;
+
+// Longest hitscan ray in curvature units: the weapon's range, but no further
+// than the fog in K<=0, and in spherical space just short of a full lap so it
+// can't come round and hit its owner.
+function maxRange(W, wep) {
+  const r = wep.range * W.scale;
+  return W.K > 0 ? Math.min(r, TAU - 0.35 * W.scale) : Math.min(r, W.depthMax);
+}
+
+// Distance along ray B to the first scenery (floor in K<=0, walls, towers,
+// pillars), sampled then bisected. In K<=0 a ray that has climbed above the
+// towers and is still climbing can't come back down.
+function sceneryLength(v, B, max) {
+  const sp = v.sp, sc = v.W.scale, dt = 0.035 * sc, top = TOWER_H * sc;
+  const solid = (t) => {
+    const p = rayPoint(sp, B, t), h = sp.height(p);
+    return h < top && (h < 0 ? v.W.K <= 0 : solidAt(sp, v.T, p, sc));
+  };
+  let hPrev = -Infinity;
+  for (let t = dt; t < max + dt; t += dt) {
+    const tt = Math.min(t, max), h = sp.height(rayPoint(sp, B, tt));
+    if (v.W.K <= 0 && h > top && h > hPrev) return max;
+    hPrev = h;
+    if (!solid(tt)) continue;
+    let a = tt - dt, b = tt;
+    for (let i = 0; i < 6; i++) { const m = (a + b) / 2; if (solid(m)) b = m; else a = m; }
+    return a;
+  }
+  return max;
+}
+
+// Where does the ray from frame B first enter the sphere (c, r)? -1 if it
+// misses. In the ray's frame q = inv(B)·c the ray is the -z axis:
+// hypot(q0, q1) is sinh/sin/plain of the perpendicular distance and (q2, q3)
+// locates its foot along the ray.
+function enter(sp, Binv, c, r) {
+  const q = sp.apply(Binv, c);
+  let perp, along;
+  if (sp.K === 0) { perp = Math.hypot(q[0], q[1]) / q[3]; along = -q[2] / q[3]; }
+  else if (sp.K < 0) { perp = Math.asinh(Math.hypot(q[0], q[1])); along = Math.atanh(Math.max(-1, Math.min(1, -q[2] / q[3]))); }
+  else { perp = Math.asin(Math.min(1, Math.hypot(q[0], q[1]))); along = (Math.atan2(-q[2], q[3]) + TAU) % TAU; }
+  if (!(perp < r) || along <= 0) return -1;
+  return Math.max(0, along - Math.sqrt(r * r - perp * perp));
+}
+
+// Trace one ray: its length (to scenery or the first victim) and the players
+// it hits, nearest first (all of them if the weapon pierces).
+function trace(v, B, wep) {
+  const sp = v.sp, sc = v.W.scale, Binv = sp.inv(B);
+  let len = sceneryLength(v, B, maxRange(v.W, wep));
+  const hits = [];
+  for (const [id, r] of G.remotes) {
+    if (!r.M || r.w !== v.key || r.dead) continue;
+    const a = enter(sp, Binv, G.centerOf(v, r.M, r.y), v.dim.hitR), b = enter(sp, Binv, sp.lift(pos(r.M), (r.y + HEAD.y) * sc), HEAD.r * sc);
+    const t = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+    if (t >= 0 && t < len) hits.push({ id, t });
+  }
+  hits.sort((x, y) => x.t - y.t);
+  if (!wep.pierce && hits.length) { hits.length = 1; len = hits[0].t; }
+  return { len, hits };
+}
+
+// The visible ray starts at the gun, not the eye: offset by MUZ and bent so it
+// meets the true ray where that ends (or a little way out, in spherical space,
+// where the long way round would confuse `log`).
+function visualRay(sp, F, len, sc) {
+  const M0 = mul(mul(mul(F, sp.trans(0, MUZ[0] * sc)), sp.trans(1, MUZ[1] * sc)), sp.trans(2, MUZ[2] * sc));
+  const L0 = sp.K > 0 ? Math.min(len, 2.5) : len;
+  if (L0 < 0.2 * sc) return { B: F, len };
+  const d = sp.log(sp.apply(sp.inv(M0), rayPoint(sp, F, L0)));
+  const yaw = Math.atan2(d[0], -d[2]), pitch = Math.atan2(d[1], Math.hypot(d[0], d[2]));
+  const B = sp.renorm(mul(mul(M0, sp.rot(0, 2, yaw)), sp.rot(1, 2, pitch)));
+  return { B, len: L0 === len ? Math.hypot(...d) : len + MUZ[2] * sc };
+}
+
 // ---------------------------------------------------------------- firing
 
-const myCenter = () => G.centerOf(G.view, G.me.M, G.me.y);
-const rgbOf = (id) => (id === G.myId ? hexRGB(G.myColor) : G.remotes.get(id)?.rgb || WHITE);
+const camFrame = () => G.view.sp.renorm(G.camera());
 
-function muzzle() {
-  const sp = G.view.sp, sc = G.view.W.scale;
-  return sp.renorm(mul(mul(mul(G.camera(), sp.trans(0, 0.05 * sc)), sp.trans(1, -0.045 * sc)), sp.trans(2, -0.12 * sc)));
+// Pellet frames around the view ray: the shotgun fires a ring pattern (one on
+// axis, the rest jittered round a cone), the machinegun a random disc.
+function pellets(B, wep, sp) {
+  const out = [];
+  for (let i = 0; i < wep.pellets; i++) {
+    let yaw = 0, pitch = 0;
+    if (wep.pellets > 1 && i > 0) {
+      const a = (TAU * (i - 1)) / (wep.pellets - 1) + Math.random() * 0.4, r = wep.spread * (0.45 + 0.55 * Math.random());
+      yaw = r * Math.cos(a); pitch = r * Math.sin(a);
+    } else if (wep.spread) {
+      const a = Math.random() * TAU, r = wep.spread * Math.sqrt(Math.random());
+      yaw = r * Math.cos(a); pitch = r * Math.sin(a);
+    }
+    out.push(sp.renorm(mul(mul(B, sp.rot(0, 2, yaw)), sp.rot(1, 2, pitch))));
+  }
+  return out;
 }
 
 export function fireWeapon() {
-  const me = G.me, key = me.wep, wep = WEAPONS[key], v = G.view, sp = v.sp;
-  if (cd[key] > 0) return;
-  cd[key] = me.fireT = wep.cooldown;
-  kick = 1;
-  flashT = 0.07;
-  const B = muzzle(), bid = `${G.myId}:${seq++}`;
-  if (wep.hitscan) return fireLance(v, B, bid);
-  // cone: pellet 0 on axis, the rest on a jittered ring (yaw/pitch offsets of the muzzle frame)
-  const frames = [];
-  for (let i = 0; i < wep.pellets; i++) {
-    let yaw = (Math.random() - 0.5) * wep.spread, pitch = (Math.random() - 0.5) * wep.spread;
-    if (i > 0) {
-      const a = (TAU * (i - 1)) / (wep.pellets - 1) + Math.random() * 0.3, r = wep.spread * (0.7 + 0.3 * Math.random());
-      yaw = r * Math.cos(a); pitch = r * Math.sin(a);
+  const me = G.me, key = me.wep, wep = ARSENAL[key], v = G.view, sp = v.sp;
+  if (cd[key] > 0 || me.dead) return;
+  cd[key] += wep.cooldown;
+  me.fireT = cd[key];
+  kick = Math.min(1, (key === 'mg' || key === 'lg' ? kick : 0) + LOOK[key].kick);
+  flashT = LOOK[key].ft;
+  if (!wep.hitscan) return fireRocket(v);
+  const frames = pellets(camFrame(), wep, sp), lens = [], hits = [], dmgBy = new Map();
+  for (const F of frames) {
+    const tr = trace(v, F, wep);
+    lens.push(tr.len);
+    for (const h of tr.hits) {
+      hits.push({ id: h.id, dmg: wep.dmg });
+      const p = rayPoint(sp, F, h.t), o = dmgBy.get(h.id);
+      dmgBy.set(h.id, { dmg: (o?.dmg || 0) + wep.dmg, p: o?.p || p });
     }
-    frames.push(sp.renorm(mul(mul(B, sp.rot(0, 2, yaw)), sp.rot(1, 2, pitch))));
   }
-  const rgb = hexRGB(G.myColor);
-  frames.forEach((F, i) => G.bullets.push({ w: me.w, B: F, age: 0, owner: G.myId, bid: `${bid}.${i}`, wep: key, rgb }));
-  G.net({ t: 'shot', w: me.w, wep: key, frames: frames.map((F) => Array.from(F)), bid });
-  sfx(key);
+  G.net({ t: 'fire', w: me.w, wep: key, frames: frames.map((F) => Array.from(F)), lens, hits });
+  shotFx({ id: G.myId, w: me.w, wep: key, frames, lens, mine: true, hitAt: [...dmgBy.values()].map((h) => h.p) });
+  for (const [id, h] of dmgBy) G.confirmHit(id, h.dmg, h.p);
+  if (key === 'lg') { lgT = 0.09; lgLen = lens[0]; }
+  else sfx(key);
+}
+
+// Visuals (and sound, for others' shots) for one hitscan volley.
+function shotFx({ id, w, wep, frames, lens, mine, hitAt = [] }) {
+  const v = getWorld(w), sp = v.sp, sc = v.W.scale, rgb = rgbOf(id), look = LOOK[wep], max = maxRange(v.W, ARSENAL[wep]);
+  const bodies = mine ? [] : [...G.remotes.values(), G.me].filter((r) => r.M && r.w === w && !r.dead).map((r) => G.centerOf(v, r.M, r.y));
+  const flesh = (p) => hitAt.some((q) => sp.dist(p, q) < 0.05 * sc) || bodies.some((c) => sp.dist(p, c) < v.dim.hitR * 1.6);
+  frames.forEach((F, i) => {
+    const { B, len } = visualRay(sp, F, lens[i], sc), end = rayPoint(sp, B, len);
+    const struck = lens[i] < max - 1e-3, body = struck && flesh(end);
+    if (wep === 'mg') {
+      fx.tracer(w, B, len, [1, 0.85, 0.5]);
+      if (body) { fx.flash(w, end, 0.05, [1, 0.25, 0.2], 0.12); fx.sparks(w, end, 3, [1, 0.3, 0.25], 1.4); }
+      else if (struck) { fx.flash(w, end, 0.04, [1, 0.75, 0.4], 0.5); fx.sparks(w, end, 4, [1, 0.8, 0.45]); fx.puff(w, end, 0.03, undefined, 0.4, 0.3); }
+    } else if (wep === 'sg') {
+      fx.streak(w, B, len, [1, 0.8, 0.5]);
+      if (body) fx.flash(w, end, 0.05, [1, 0.25, 0.2], 0.15);
+      else if (struck) { fx.puff(w, end, 0.05, undefined, 0.6, 0.5); fx.sparks(w, end, 2, [1, 0.75, 0.4], 1.6); fx.flash(w, end, 0.03, [1, 0.7, 0.35], 0.35); }
+    } else if (wep === 'rg') {
+      fx.rail(w, B, len, rgb);
+      if (struck) { fx.flash(w, end, 0.12, rgb, 0.3); fx.sparks(w, end, 10, [0.8, 1, 1], 2.4, 0.35); }
+    } else if (wep === 'lg') {
+      fx.lightning(id, w, B, len, LG_RGB, mine ? 0.09 : 0.07);
+    }
+    if (!mine && i === 0) fx.flash(w, pos(B), 0.06 * look.fs, look.fx, 0.06);
+  });
+  if (!mine && w === G.me.w) sfxAt(wep === 'lg' ? 'lgzap' : wep, sp, sp.inv(G.camera()), pos(frames[0]), sc);
+}
+
+// Others' hitscan shots (players, and any bot that sends the same format): visuals only.
+function onFire(msg) {
+  if (!ARSENAL[msg.wep]?.hitscan || !getWorld(msg.w) || !Array.isArray(msg.frames) || !msg.frames.length) return;
+  const frames = msg.frames.map((f) => Float64Array.from(f)), lens = frames.map((_, i) => +msg.lens?.[i] || 0);
+  shotFx({ id: msg.id, w: msg.w, wep: msg.wep, frames, lens, mine: false });
 }
 
 // ---------------------------------------------------------------- rockets
 
-// Advance one rocket. Only its owner decides when it goes off.
+function fireRocket(v) {
+  const me = G.me, sp = v.sp, sc = v.W.scale;
+  const B = sp.renorm(mul(mul(mul(camFrame(), sp.trans(0, MUZ[0] * sc * 0.6)), sp.trans(1, MUZ[1] * sc * 0.6)), sp.trans(2, MUZ[2] * sc)));
+  const bid = `${G.myId}:${seq++}`;
+  G.bullets.push({ w: me.w, B, age: 0, owner: G.myId, bid: `${bid}.0`, wep: 'rl', rgb: hexRGB(G.myColor) });
+  G.net({ t: 'shot', w: me.w, wep: 'rl', frames: [Array.from(B)], bid });
+  sfx('rl');
+}
+
+// Advance one rocket (anyone's) and puff its smoke trail. Only its owner
+// decides when it goes off.
 export function stepRocket(b, dt) {
-  const v = getWorld(b.w), sp = v.sp, sc = v.W.scale, wep = WEAPONS.rocket;
+  const v = getWorld(b.w), sp = v.sp, sc = v.W.scale, wep = ARSENAL.rl;
   const prev = pos(b.B);
   b.B = sp.renorm(mul(b.B, sp.trans(2, -wep.speed * sc * dt)));
   b.age += dt;
+  b.smokeT = (b.smokeT ?? 0) - dt;
+  if (b.smokeT <= 0) {
+    b.smokeT = 0.018;
+    fx.puff(b.w, pos(mul(b.B, sp.trans(2, 0.08 * sc))), 0.04, [0.45, 0.43, 0.42], 1, 0.5);
+  }
   const bp = pos(b.B), solid = solidAt(sp, v.T, bp, sc);
   if (b.owner !== G.myId) { if (solid) b.dead = true; return; }
   const near = (c, r) => sp.dist(bp, c) < r + 0.06 * sc;
   let at = solid ? prev : b.age >= wep.life ? bp : null;
   if (!at) for (const r of G.remotes.values())
     if (r.M && r.w === b.w && !r.dead && near(G.centerOf(v, r.M, r.y), v.dim.hitR)) { at = bp; break; }
-  if (!at && b.w === G.me.w && b.age > 0.4 && near(myCenter(), v.dim.hitR)) at = bp;
+  if (!at && b.w === G.me.w && b.age > 0.4 && near(G.centerOf(v, G.me.M, G.me.y), v.dim.hitR)) at = bp;
   if (!at) return;
   b.dead = true;
-  const msg = { t: 'boom', w: b.w, p: Array.from(at), bid: b.bid, wep: 'rocket' };
+  const msg = { t: 'boom', w: b.w, p: Array.from(at), bid: b.bid, wep: 'rl' };
   G.net(msg);
   onBoom({ ...msg, id: G.myId });
 }
 
+// Splash: linear falloff from the body's surface (a direct hit is full damage).
+const falloff = (d, v) => Math.max(0, 1 - Math.max(0, d - v.dim.hitR) / (ARSENAL.rl.splash * v.W.scale));
+
 function onBoom(msg) {
-  const v = getWorld(msg.w), sp = v.sp, sc = v.W.scale, p = sp.norm(msg.p), me = G.me;
-  const R = WEAPONS.rocket.splash * sc, rgb = rgbOf(msg.id), mine = msg.id === G.myId;
+  const v = getWorld(msg.w), sp = v.sp, sc = v.W.scale, p = sp.norm(msg.p), me = G.me, wep = ARSENAL.rl;
+  const mine = msg.id === G.myId;
   for (const b of G.bullets) if (b.bid === msg.bid) b.dead = true;
   const M = sp.transl(sp.log(p));
-  booms.push({ w: msg.w, M, age: 0, rgb });
-  for (let i = 0; i < 26; i++) {
-    const S = mul(mul(M, sp.rot(0, 2, Math.random() * TAU)), sp.rot(1, 2, Math.random() * 3 - 1.5));
-    G.sparks.push({ w: msg.w, B: S, age: 0, life: 0.3 + Math.random() * 0.3, v: (1 + Math.random() * 2) * sc, rgb: Math.random() < 0.5 ? rgb : [1, 0.6, 0.2] });
+  booms.push({ w: msg.w, M, age: 0 });
+  fx.flash(msg.w, p, 0.8, [1, 0.85, 0.6], 0.25);
+  fx.flash(msg.w, p, 0.35, [1, 0.45, 0.12], 0.5);
+  fx.sparks(msg.w, p, 26, [1, 0.7, 0.3], 3.4, 0.45);
+  for (let i = 0; i < 7; i++) {
+    const q = sp.apply(mul(mul(M, sp.rot(0, 2, Math.random() * TAU)), sp.rot(1, 2, Math.random() * 3 - 1.5)), [0, 0, -sp.S(0.12 * sc), sp.C(0.12 * sc)]);
+    fx.puff(msg.w, q, 0.15, [0.3, 0.28, 0.27], 1.3, 0.6);
   }
   if (msg.w !== me.w) return;
-  const c = myCenter(), d = sp.dist(p, c);
   sfxAt('boom', sp, sp.inv(G.camera()), p, sc, 1.3);
-  if (d < R && !me.dead) {
-    const f = 1 - d / R;
-    G.takeHit({ t: 'hit', by: msg.id, wep: 'rocket', dmg: Math.round(WEAPONS.rocket.dmg * f * (mine ? SELF_SPLASH : 1)), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
-    if (mine) me.vy = Math.max(0, me.vy) + 2.4 * v.dim.jump * f;
+  const f = falloff(sp.dist(p, G.centerOf(v, me.M, me.y)), v);
+  if (f > 0 && !me.dead) {
+    G.takeHit({ t: 'hit', by: msg.id, wep: 'rl', dmg: Math.round(wep.dmg * f * (mine ? SELF_SPLASH : 1)), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
+    G.knock(p, wep.knock * f);
   }
-  // bots live on the server and can't take splash themselves: their victims' shooter reports it
+  // bots live on the server and can't take splash themselves: the shooter reports it
   if (mine)
     for (const [id, r] of G.remotes) {
       if (!r.bot || r.dead || !r.M || r.w !== msg.w) continue;
-      const dd = sp.dist(p, G.centerOf(v, r.M, r.y));
-      if (dd >= R) continue;
-      G.hitMark();
-      G.net({ t: 'npc', kind: 'bot', id, w: msg.w, wep: 'rocket', dmg: Math.round(WEAPONS.rocket.dmg * (1 - dd / R)), bid: `${msg.bid}:b${id}` });
+      const c = G.centerOf(v, r.M, r.y), fb = falloff(sp.dist(p, c), v);
+      if (fb <= 0) continue;
+      const dmg = Math.round(wep.dmg * fb);
+      G.net({ t: 'npc', kind: 'bot', id, w: msg.w, wep: 'rl', dmg, bid: `${msg.bid}:b${id}` });
+      G.confirmHit(id, dmg, c);
     }
-}
-
-// ---------------------------------------------------------------- lance
-
-const rayPoint = (sp, B, t) => sp.apply(B, [0, 0, -sp.S(t), sp.C(t)]);
-
-// Max lance length in curvature units: range, stopped by the floor (K<=0) and
-// arena walls; in spherical space just short of a full lap so it misses its owner.
-function lanceRange(W) {
-  const r = WEAPONS.rail.range * W.scale;
-  return W.K > 0 ? Math.min(r, TAU - 0.35 * W.scale) : r;
-}
-function lanceLength(v, B) {
-  const sp = v.sp, sc = v.W.scale, len = lanceRange(v.W);
-  if (v.W.K > 0) return len;
-  for (let t = 0.03 * sc; t < len; t += 0.03 * sc) {
-    const p = rayPoint(sp, B, t), h = sp.height(p);
-    if (h < 0 || (h < WALL_H * sc && !insideArena(sp, v.T, sp.foot(p)))) return t;
-  }
-  return len;
-}
-
-// Is point c within r of the ray from frame B (length len)? In the ray's frame
-// q = inv(B)·c the ray is the -z axis: sqrt(q0²+q1²) is sinh/sin/plain of the
-// perpendicular distance and (q2, q3) locates the foot along the ray.
-function onRay(sp, B, len, c, r) {
-  const q = sp.apply(sp.inv(B), c);
-  let perp, along;
-  if (sp.K === 0) { perp = Math.hypot(q[0], q[1]) / q[3]; along = -q[2] / q[3]; }
-  else if (sp.K < 0) { perp = Math.asinh(Math.hypot(q[0], q[1])); along = Math.atanh(-q[2] / q[3]); }
-  else { perp = Math.asin(Math.min(1, Math.hypot(q[0], q[1]))); along = (Math.atan2(-q[2], q[3]) + TAU) % TAU; }
-  return perp < r && along > 0 && along < len;
-}
-
-function fireLance(v, B, bid) {
-  const len = lanceLength(v, B);
-  G.net({ t: 'rail', w: v.key, b: Array.from(B), len, bid });
-  onRail({ id: G.myId, w: v.key, b: B, len, bid });
-}
-
-function onRail(msg) {
-  const v = getWorld(msg.w), sp = v.sp, sc = v.W.scale, me = G.me;
-  const B = Float64Array.from(msg.b), len = Math.max(0, Math.min(+msg.len || 0, lanceRange(v.W)));
-  const n = Math.ceil(len / (SEG * sc)), frames = [];
-  for (let k = 0; k < n; k++) frames.push(mul(B, sp.trans(2, -k * SEG * sc)));
-  beams.push({ w: msg.w, frames, age: 0, rgb: rgbOf(msg.id) });
-  if (msg.w === me.w) sfxAt('rail', sp, sp.inv(G.camera()), pos(B), sc);
-  if (msg.id === G.myId) {
-    for (const [id, r] of G.remotes)
-      if (r.bot && !r.dead && r.M && r.w === msg.w && onRay(sp, B, len, G.centerOf(v, r.M, r.y), v.dim.hitR)) {
-        G.hitMark();
-        G.net({ t: 'npc', kind: 'bot', id, w: msg.w, wep: 'rail', dmg: WEAPONS.rail.dmg, bid: `${msg.bid}:b${id}` });
-      }
-  } else if (msg.w === me.w && onRay(sp, B, len, myCenter(), v.dim.hitR)) {
-    G.takeHit({ t: 'hit', by: msg.id, wep: 'rail', dmg: WEAPONS.rail.dmg, bid: `${msg.bid}:${G.myId}` }, pos(B), 0.8);
-  }
 }
 
 export function onWeaponMsg(msg) {
   if (msg.t === 'boom') onBoom(msg);
-  else if (msg.t === 'rail') onRail(msg);
+  else if (msg.t === 'fire') onFire(msg);
 }
 
+// ---------------------------------------------------------------- per frame
+
 export function updateWeapons(dt) {
-  for (const k of WEAPON_ORDER) cd[k] = Math.max(0, cd[k] - dt);
+  // cooldowns may dip just below 0 so a held trigger keeps the exact fire rate
+  for (const k of ARSENAL_ORDER) cd[k] = Math.max(-0.03, cd[k] - dt);
   kick = Math.max(0, kick - dt * 5);
   flashT -= dt;
   glowT += dt;
+  const me = G.me, v = G.view, sp = v.sp, sc = v.W.scale, p = pos(me.M);
+  // the lightning beam follows the gun every frame; the crackle loops while it's
+  // live (each 50 ms tick refreshes it, so it dies right after the trigger is let go)
+  lgT = me.wep === 'lg' && !me.dead ? lgT - dt : 0;
+  if (lgT > 0) {
+    const r = visualRay(sp, camFrame(), lgLen, sc);
+    fx.lightning(G.myId, me.w, r.B, r.len, LG_RGB, lgT);
+    kick = Math.max(kick, 0.08 + 0.06 * Math.random());
+  } else fx.lightningOff(G.myId);
+  loop('lg', lgT > 0);
   // walk bob: how fast the feet are moving along the floor (ignores portal jumps)
-  const me = G.me, sc = G.view.W.scale, p = pos(me.M);
-  const speed = lastPos && lastPos.w === me.w && dt > 0 ? G.view.sp.dist(lastPos.p, p) / sc / dt : 0;
+  const speed = lastPos && lastPos.w === me.w && dt > 0 ? sp.dist(lastPos.p, p) / sc / dt : 0;
   lastPos = { w: me.w, p };
   const moving = speed > 0.3 && speed < 5 && me.y === 0 && !me.dead ? 1 : 0;
   walk += (moving - walk) * Math.min(1, dt * 8);
@@ -242,10 +350,9 @@ export function updateWeapons(dt) {
   const k = Math.exp(-dt * 7);
   swayX *= k; swayY *= k;
   swapT = Math.max(0, swapT - dt);
-  for (const b of beams) b.age += dt;
   for (const b of booms) b.age += dt;
-  beams = beams.filter((b) => b.age < BEAM_LIFE);
   booms = booms.filter((b) => b.age < BOOM_LIFE);
+  fx.updateFx(dt);
 }
 
 // ---------------------------------------------------------------- meshes
@@ -255,15 +362,6 @@ function fxMeshes(v) {
   if (meshCache.has(v.key)) return meshCache.get(v.key);
   const sp = v.sp, sc = v.W.scale;
 
-  // tube segment along -z, radius rr, length SEG (lance beams)
-  const tube = (rr) => {
-    const b = new Builder(sp), sides = 6, rings = 3, L = SEG * sc, sr = sp.S(rr), cr = sp.C(rr);
-    const P = (i, j) => { const a = (TAU * i) / sides, t = (L * j) / rings; return [sr * Math.cos(a), sr * Math.sin(a), -sp.S(t) * cr, sp.C(t) * cr]; };
-    for (let i = 0; i < sides; i++)
-      for (let j = 0; j < rings; j++)
-        for (const [a, c] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j], [i + 1, j + 1], [i, j + 1]]) b.push(P(a, c), WHITE, 1);
-    return b.mesh();
-  };
   // geodesic sphere of radius r about the origin (explosion shells)
   const sphere = (r) => {
     const b = new Builder(sp), nu = 16, nv = 9, s = sp.S(r), c = sp.C(r);
@@ -273,12 +371,19 @@ function fxMeshes(v) {
         for (const [a, cc] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j], [i + 1, j + 1], [i, j + 1]]) b.push(P(a, cc), WHITE, 1);
     return b.mesh();
   };
-  const R = WEAPONS.rocket.splash * sc;
+  const R = ARSENAL.rl.splash * sc;
 
   const rocket = new Builder(sp, sc);
-  rocket.box(-0.028, 0.028, -0.028, 0.028, -0.07, 0.07, WHITE, 1, { unlit: true });
-  const flash = new Builder(sp, sc);
-  flash.box(-0.016, 0.016, -0.016, 0.016, -0.03, 0.005, WHITE, 1, { unlit: true });
+  rocket.box(-0.022, 0.022, -0.022, 0.022, -0.07, 0.05, [0.75, 0.75, 0.7], 1);
+  rocket.box(-0.014, 0.014, -0.014, 0.014, -0.1, -0.07, [1, 0.5, 0.25], 1, { unlit: true });
+  // muzzle flash: a short cone-ish block plus a cross of fins, sized per weapon
+  const flash = (s) => {
+    const f = new Builder(sp, sc);
+    f.box(-0.016 * s, 0.016 * s, -0.016 * s, 0.016 * s, -0.03 * s, 0.005, WHITE, 1, { unlit: true });
+    f.box(-0.03 * s, 0.03 * s, -0.004 * s, 0.004 * s, -0.012 * s, 0.002, WHITE, 1, { unlit: true });
+    f.box(-0.004 * s, 0.004 * s, -0.03 * s, 0.03 * s, -0.012 * s, 0.002, WHITE, 1, { unlit: true });
+    return f.mesh();
+  };
 
   // view models, modelled around the grip (origin); muzzle at z = -LOOK.tip.
   // Two meshes per gun: the lit body and its unlit glowing accents.
@@ -297,7 +402,7 @@ function fxMeshes(v) {
         b.flatTri([cx, cy, z1], P(i, z1), P(i + 1, z1), col, cen, 1, opts);
       }
     };
-    if (k === 'rifle') {
+    if (k === 'mg') {
       box(g, -0.014, 0.014, -0.012, 0.016, -0.07, 0.045, body);           // receiver
       box(g, -0.006, 0.006, 0.016, 0.021, -0.065, 0.03, dark);            // top rail
       box(g, -0.004, 0.004, 0.021, 0.031, -0.02, -0.006, dark);           // rear sight
@@ -310,7 +415,7 @@ function fxMeshes(v) {
       box(g, -0.0085, 0.0085, -0.056, -0.012, 0.006, 0.03, dark);         // grip
       box(g, -0.009, 0.009, -0.022, 0.01, 0.045, 0.06, mid);              // stock
       box(e, -0.0144, 0.0144, 0.004, 0.006, -0.06, 0.032, acc);           // side strip
-    } else if (k === 'scatter') {
+    } else if (k === 'sg') {
       box(g, -0.022, 0.022, -0.016, 0.015, -0.055, 0.04, body);           // breech
       for (const x of [-0.0095, 0.0095]) {
         cyl(g, x, 0.005, 0.0085, -0.148, -0.055, dark);                    // barrels
@@ -322,7 +427,7 @@ function fxMeshes(v) {
       box(e, -0.004, 0.004, 0.015, 0.018, -0.05, 0.03, acc);              // top rib
       box(g, -0.009, 0.009, -0.062, -0.016, 0.008, 0.034, dark);          // grip
       box(g, -0.012, 0.012, -0.026, 0.008, 0.04, 0.055, mid);             // stock stub
-    } else if (k === 'rocket') {
+    } else if (k === 'rl') {
       cyl(g, 0, 0.008, 0.021, -0.155, 0.03, body, 10);                    // tube
       cyl(g, 0, 0.008, 0.027, -0.172, -0.152, dark, 10);                   // flared mouth
       cyl(e, 0, 0.008, 0.016, -0.1745, -0.17, acc, 10);                    // warhead glow
@@ -333,6 +438,18 @@ function fxMeshes(v) {
       box(g, -0.007, 0.007, -0.06, -0.018, -0.1, -0.082, dark);           // fore grip
       box(g, -0.006, 0.006, 0.028, 0.041, -0.075, -0.025, dark);          // scope
       box(e, -0.004, 0.004, 0.03, 0.039, -0.0765, -0.074, acc);
+    } else if (k === 'lg') {
+      box(g, -0.017, 0.017, -0.018, 0.014, -0.05, 0.045, body);           // body
+      cyl(g, 0, 0, 0.013, -0.125, -0.05, mid);                             // coil housing
+      for (let z = -0.118; z < -0.055; z += 0.016) cyl(e, 0, 0, 0.0152, z, z + 0.005, acc); // glowing coils
+      cyl(g, 0, 0, 0.005, -0.162, -0.125, dark, 6);                        // emitter rod
+      for (const a of [0, 2.09, 4.19]) {                                   // prongs
+        const px = Math.cos(a) * 0.011, py = Math.sin(a) * 0.011;
+        box(g, px - 0.002, px + 0.002, py - 0.002, py + 0.002, -0.165, -0.125, dark);
+      }
+      cyl(e, 0, 0, 0.0075, -0.172, -0.162, acc);                           // tip
+      box(e, 0.017, 0.0205, -0.01, 0.006, -0.04, 0.03, acc);              // cell
+      box(g, -0.0085, 0.0085, -0.058, -0.018, 0.008, 0.034, dark);        // grip
     } else {
       box(g, -0.012, 0.012, -0.016, 0.012, -0.06, 0.045, body);           // body
       box(g, -0.005, 0.005, 0.012, 0.02, -0.07, 0.04, dark);              // spine
@@ -347,10 +464,10 @@ function fxMeshes(v) {
   };
 
   const m = {
-    core: tube(0.005 * sc), halo: tube(0.014 * sc),
     shells: [0.2, 0.4, 0.6, 0.8, 1].map((f) => sphere(f * R)),
-    rocket: rocket.mesh(), flash: flash.mesh(),
-    guns: Object.fromEntries(WEAPON_ORDER.map((k) => [k, gun(k)])),
+    rocket: rocket.mesh(),
+    flash: Object.fromEntries(ARSENAL_ORDER.map((k) => [k, flash(LOOK[k].fs)])),
+    guns: Object.fromEntries(ARSENAL_ORDER.map((k) => [k, gun(k)])),
   };
   meshCache.set(v.key, m);
   return m;
@@ -358,29 +475,29 @@ function fxMeshes(v) {
 
 // ---------------------------------------------------------------- drawing
 
-// Transparent weapon effects in world v (call at the end of a world pass).
+// Rockets, blast shells and every fx.js effect in world v (call at the end of a world pass).
 export function drawWeaponFx(v) {
-  const m = fxMeshes(v), sc = v.W.scale;
+  const m = fxMeshes(v), sp = v.sp, sc = v.W.scale;
+  for (const b of G.bullets) if (b.w === v.key && b.wep === 'rl') draw(m.rocket, b.B, WHITE);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
-  for (const b of G.bullets) if (b.w === v.key && b.wep === 'rocket') draw(m.rocket, b.B, [1, 0.55, 0.2], { glow: 1, alpha: 0.6 });
-  for (const b of beams) {
-    if (b.w !== v.key) continue;
-    const a = 1 - b.age / BEAM_LIFE;
-    for (const [i, F] of b.frames.entries()) {
-      if (i) draw(m.halo, F, b.rgb, { glow: 1, alpha: 0.35 * a, cull: SEG * sc });
-      draw(m.core, F, WHITE, { glow: 1, alpha: a, cull: SEG * sc });
-    }
-  }
   for (const b of booms) {
     if (b.w !== v.key) continue;
     const f = b.age / BOOM_LIFE, shell = m.shells[Math.min(m.shells.length - 1, Math.floor(f * 1.6 * m.shells.length))];
-    draw(shell, b.M, [1, 0.6, 0.25], { glow: 1, alpha: 0.55 * (1 - f) });
-    draw(m.shells[0], b.M, [1, 0.95, 0.7], { glow: 1, alpha: Math.max(0, 1 - 3 * f) });
+    draw(shell, b.M, [1, 0.6, 0.25], { glow: 1, alpha: 0.45 * (1 - f) });
   }
   gl.depthMask(true);
   gl.disable(gl.BLEND);
+  fx.drawFx(v, (e) => {
+    // rocket exhaust: a hot core and a flickering orange halo behind each rocket
+    for (const b of G.bullets) {
+      if (b.w !== v.key || b.wep !== 'rl') continue;
+      const tail = pos(mul(b.B, sp.trans(2, 0.1 * sc)));
+      e.blob(e.glow, tail, 0.03 * sc, [1, 0.95, 0.8], 1);
+      e.blob(e.glow, tail, (0.07 + 0.03 * Math.random()) * sc, [1, 0.45, 0.1], 0.7, Math.random() * TAU);
+    }
+  });
 }
 
 // First-person gun (camera space, over a cleared depth buffer) and the weapon bar.
@@ -389,22 +506,23 @@ export function drawWeapons() {
   for (const el of document.querySelectorAll('#weapons .slot')) {
     const key = el.dataset.k;
     el.classList.toggle('on', key === me.wep);
-    el.lastChild.firstChild.style.width = `${100 * (1 - cd[key] / WEAPONS[key].cooldown)}%`;
+    el.lastChild.firstChild.style.width = `${100 * (1 - Math.max(0, cd[key]) / ARSENAL[key].cooldown)}%`;
   }
   if (me.dead) return;
   gl.clear(gl.DEPTH_BUFFER_BIT);
   beginPass(v, IDENT, 1);
   const k = kick * kick, bx = Math.sin(bobPh) * 0.005 * walk, by = -Math.abs(Math.cos(bobPh)) * 0.006 * walk;
-  const x = HOLD.x + bx - swayX * 0.008, y = HOLD.y + by + swayY * 0.006 - 0.1 * swapT / SWITCH_T, z = HOLD.z + 0.028 * k;
+  const x = HOLD.x + bx - swayX * 0.008, y = HOLD.y + by + swayY * 0.006 - 0.1 * swapT / SWITCH_T, z = HOLD.z + 0.03 * k;
   const O = mul(mul(mul(mul(sp.trans(0, x * sc), sp.trans(1, y * sc)), sp.trans(2, z * sc)),
     sp.rot(0, 2, HOLD.yaw + swayX * 0.06 + bx * 2)), sp.rot(1, 2, 0.16 * k - swayY * 0.05));
-  const gm = m.guns[me.wep], pulse = 0.8 + 0.2 * Math.sin(glowT * 3) + 0.6 * k;
+  const gm = m.guns[me.wep], pulse = 0.8 + 0.2 * Math.sin(glowT * 3) + 0.6 * k + (lgT > 0 ? 0.5 * Math.random() : 0);
   draw(gm.body, O, WHITE);
   draw(gm.glow, O, [pulse, pulse, pulse], { glow: 1 });
-  if (flashT > 0) {
+  if (flashT > 0 || lgT > 0) {
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-    draw(m.flash, mul(mul(O, sp.trans(2, -look.tip * GS * sc)), sp.rot(0, 1, Math.random() * TAU)), look.fx, { glow: 1, alpha: Math.min(1, flashT / 0.04) });
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    const al = lgT > 0 ? 0.5 + 0.4 * Math.random() : Math.min(1, flashT / (look.ft * 0.6));
+    draw(m.flash[me.wep], mul(mul(O, sp.trans(2, -look.tip * GS * sc)), sp.rot(0, 1, Math.random() * TAU)), look.fx, { glow: 1, alpha: al });
     gl.disable(gl.BLEND);
   }
 }

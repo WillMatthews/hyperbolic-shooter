@@ -9,9 +9,9 @@
 // it, and has its own skill (reaction time, aim noise, strafe rhythm).
 
 import { ORIGIN, mul, pos, walkable, solidAt } from './public/geom.js';
-import { PLAYER, WEAPONS, BOT_NAMES } from './public/shared.js';
+import { PLAYER, ARSENAL, BOT_NAMES } from './public/shared.js';
 
-const RIFLE = WEAPONS.rifle;
+const RIFLE = { ...ARSENAL.mg, speed: 6, life: 3.4 }; // projectile stand-in until ticket 8
 const MIN_PEOPLE = 3;      // humans + bots per occupied world
 const RESPAWN = 2;         // s
 const NEAR = 1, FAR = 1.6; // preferred range band, player units
