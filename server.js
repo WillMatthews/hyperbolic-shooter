@@ -1,7 +1,8 @@
 // Static file server + one WebSocket match spanning every world.
 // Clients own their movement; victims report hits on themselves, shooters
-// report hits on NPCs (drones); the server keeps score, runs the drones and
-// relays a snapshot of everything at 20 Hz.
+// report hits on NPCs (drones, bots); the server keeps score, runs the drones,
+// bots (bots.js) and health pickups (pickups.js) and relays a snapshot of
+// everything at 20 Hz.
 
 import http from 'node:http';
 import os from 'node:os';
@@ -11,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { WORLDS, Space, ORIGIN, buildTiling, mul, pos } from './public/geom.js';
 import { layout, MAX_DMG, DRONE, PLAYER } from './public/shared.js';
+import { createBots } from './bots.js';
+import { createPickups } from './pickups.js';
 
 const PORT = +process.env.PORT || 8080;
 const ROOT = fileURLToPath(new URL('./public/', import.meta.url));
@@ -57,11 +60,12 @@ function claimBullet(bid) {
 // ---------------------------------------------------------------- combat
 
 function damage(victim, dmg, attacker, wep) {
-  if (dmg <= 0 || victim.hp <= 0) return;
+  if (dmg <= 0 || victim.hp <= 0 || victim.dead) return;
   victim.hp -= dmg;
   if (victim.hp > 0) return;
   victim.deaths++;
   victim.hp = PLAYER.maxHp;
+  if (victim.bot) bots.died(victim);
   if (attacker === victim) {
     victim.score -= 1;
     feed(victim.w.startsWith('S') ? `${victim.name} was shot in the back by their own ${wep} — the universe is round` : `${victim.name} fragged themselves`);
@@ -87,6 +91,11 @@ function onHit(victim, msg) {
 
 function onNpcHit(shooter, msg) {
   if (!claimBullet(msg.bid)) return;
+  if (msg.kind === 'bot') {
+    const b = players.get(msg.id);
+    if (b?.bot && b.w === msg.w) damage(b, clampDmg(msg.wep, msg.dmg), shooter, msg.wep);
+    return;
+  }
   if (msg.kind !== 'drone') return;
   const W = worlds[msg.w];
   const d = W?.drones.get(msg.id);
@@ -145,15 +154,22 @@ function tickDrones(W, dt) {
   }
 }
 
+// ---------------------------------------------------------------- bots + pickups
+
+const pickups = createPickups(worlds);
+const bots = createBots({ worlds, players, broadcast, feed, damage, claimBullet, pickups, newId: () => nextId++, colors: COLORS });
+
 // ---------------------------------------------------------------- loop
 
 function tick(dt) {
+  bots.tick(dt);
   for (const W of Object.values(worlds)) tickDrones(W, dt);
   if (!players.size) return;
   broadcast({
     t: 'snap',
     p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m, pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
     d: Object.fromEntries(Object.values(worlds).filter((W) => W.drones.size).map((W) => [W.key, [...W.drones.values()].map((d) => ({ id: d.id, m: Array.from(d.M) }))])),
+    k: pickups.snapshot(),
   });
 }
 setInterval(() => tick(TICK), TICK * 1000);
@@ -209,6 +225,9 @@ wss.on('connection', (ws) => {
         break;
       case 'hit': onHit(me, msg); break;
       case 'npc': onNpcHit(me, msg); break;
+      case 'pickup':
+        if (msg.w === me.w && pickups.take(me, +msg.id, 0.25)) send(ws, { t: 'picked', w: me.w, id: +msg.id, hp: me.hp });
+        break;
     }
   });
   ws.on('close', () => {
