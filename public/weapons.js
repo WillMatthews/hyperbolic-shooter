@@ -11,7 +11,7 @@ import { ident, mul, pos, solidAt, insideArena, WALL_H } from './geom.js';
 import { WEAPONS, WEAPON_ORDER, DRONE } from './shared.js';
 import { gl, Builder, beginPass, draw } from './render.js';
 import { getWorld } from './world.js';
-import { sfx, spatial } from './audio.js';
+import { sfx, sfxAt } from './audio.js';
 
 const WHITE = [1, 1, 1];
 const IDENT = ident();
@@ -150,8 +150,7 @@ function onBoom(msg) {
   }
   if (msg.w !== me.w) return;
   const c = myCenter(), d = sp.dist(p, c);
-  const { vol, pan } = spatial(sp.apply(sp.inv(G.camera()), p), d / sc, 0.4);
-  sfx('boom', Math.min(1, vol * 1.4), pan);
+  sfxAt('boom', sp, sp.inv(G.camera()), p, sc, 1.3);
   if (d < R && !me.dead) {
     const f = 1 - d / R;
     G.takeHit({ t: 'hit', by: msg.id, wep: 'rocket', dmg: Math.round(WEAPONS.rocket.dmg * f * (mine ? SELF_SPLASH : 1)), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
@@ -219,10 +218,7 @@ function onRail(msg) {
   const n = Math.ceil(len / (SEG * sc)), frames = [];
   for (let k = 0; k < n; k++) frames.push(mul(B, sp.trans(2, -k * SEG * sc)));
   beams.push({ w: msg.w, frames, age: 0, rgb: rgbOf(msg.id) });
-  if (msg.w === me.w) {
-    const { vol, pan } = spatial(sp.apply(sp.inv(G.camera()), pos(B)), sp.dist(pos(B), pos(me.M)) / sc);
-    sfx('rail', vol, pan);
-  }
+  if (msg.w === me.w) sfxAt('rail', sp, sp.inv(G.camera()), pos(B), sc);
   if (msg.id === G.myId) {
     for (const [id, dr] of G.worldDrones(msg.w))
       if (onRay(sp, B, len, sp.lift(pos(dr.M), DRONE.height * sc), DRONE.radius * sc)) {

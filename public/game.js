@@ -2,7 +2,7 @@ import { WORLDS, ORIGIN, walkable, solidAt, mul, pos, fmtK } from './geom.js';
 import { WEAPONS, DRONE } from './shared.js';
 import { gl, canvas, main, beginPass, draw, resize, setFov, toScreen } from './render.js';
 import { getWorld } from './world.js';
-import { sfx, setVolume } from './audio.js';
+import { sfx, sfxAt, spatial, setVolume, setAmbience, feet, droneHum } from './audio.js';
 import { initWeapons, fireWeapon as fire, selectWeapon, stepRocket, onWeaponMsg, updateWeapons, drawWeaponFx, drawWeapons, recoil } from './weapons.js';
 import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, announce } from './portals.js';
 import { drawSky } from './sky.js';
@@ -43,6 +43,7 @@ function enterWorld(key, M) {
   me.hurt.clear();
   $('world-label').innerHTML = `<b>${view.W.name}</b> &nbsp; K = ${fmtK(view.W)}`;
   document.body.style.background = `rgb(${view.W.sky.map((x) => x * 255).join(',')})`;
+  setAmbience(key);
   net({ t: 'world', w: key });
 }
 
@@ -120,7 +121,11 @@ function onMsg(msg) {
         seen.add(p.id);
         let r = remotes.get(p.id);
         if (!r) remotes.set(p.id, (r = { M: null, target: null }));
-        if (r.w !== p.w) r.M = null; // changed world: snap, don't interpolate
+        if (r.w !== p.w) { // changed world: snap, don't interpolate
+          if (r.w && r.M) hear('portal', r.w, pos(r.M), 0.8);
+          if (r.w && p.m) hear('portal', p.w, pos(p.m), 0.8);
+          r.M = null;
+        }
         if (p.dead && !r.dead && r.M && r.w === p.w) explode(r.w, r.M, r.rgb);
         Object.assign(r, { w: p.w, name: p.name, color: p.color, rgb: hexRGB(p.color), pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, dead: p.dead, wep: p.wep });
         r.target = p.m ? Float64Array.from(p.m) : null;
@@ -138,14 +143,16 @@ function onMsg(msg) {
         for (const id of map.keys()) if (!dseen.has(id)) map.delete(id);
       }
       for (const key of drones.keys()) if (!(key in msg.d)) drones.delete(key);
+      const had = pickups[me.w];
       pickups = msg.k || {};
+      had?.forEach((up, i) => up && pickups[me.w]?.[i] === false && hear('pickup', me.w, pos(view.L.pickups[i].M), 0.7));
       break;
     }
     case 'shot': {
       const r = remotes.get(msg.id);
       msg.frames.forEach((b, i) =>
         bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep: msg.wep, rgb: r ? r.rgb : WHITE }));
-      if (msg.w === me.w) sfx(WEAPONS[msg.wep] ? msg.wep : 'shot', 0.3);
+      if (msg.frames.length) hear(WEAPONS[msg.wep] ? msg.wep : 'shot', msg.w, pos(msg.frames[0]), 0.8);
       break;
     }
     case 'boom':
@@ -157,7 +164,7 @@ function onMsg(msg) {
       break;
     case 'pop':
       explode(msg.w, Float64Array.from(msg.m), [1, 0.4, 0.5]);
-      if (msg.w === me.w) sfx('boom', 0.7);
+      hear('pop', msg.w, getWorld(msg.w).sp.lift(pos(msg.m), DRONE.height * getWorld(msg.w).W.scale));
       break;
     case 'died':
       die(msg);
@@ -241,6 +248,11 @@ function updateDeathCam(dt) {
   while (back > 0.1 * sc && solidAt(sp, view.T, sp.lift(pos(mul(F, sp.trans(2, back))), 0.05 * sc), sc)) back -= 0.1 * sc;
   D.back = back;
 }
+
+// play a sound at world point p, if it is in the listener's world
+function hear(kind, w, p, vol = 1) {
+  if (w === me.w) sfxAt(kind, view.sp, view.sp.inv(camera()), p, view.W.scale, vol);
+}
 const centerOf = (v, M, y = 0) => v.sp.lift(pos(M), y + v.dim.body);
 
 function explode(w, M, rgb, n = 18) {
@@ -286,6 +298,7 @@ function move(dt) {
 }
 
 function update(dt) {
+  const w0 = me.w, p0 = pos(me.M);
   if (me.dead) {
     me.deadT -= dt;
     updateDeathCam(dt);
@@ -306,6 +319,8 @@ function update(dt) {
     me.y = Math.max(0, me.y + me.vy * dt);
     if (me.y === 0) me.vy = Math.max(0, me.vy);
   }
+  feet(me.w === w0 && !me.dead ? sp.dist(p0, pos(me.M)) / view.W.scale : 0, me.y, me.vy);
+  updateHum();
 
   for (const r of remotes.values()) if (r.M) approach(getWorld(r.w).sp, r, dt * 12, getWorld(r.w).W.scale);
   for (const [key, map] of drones) {
@@ -370,6 +385,17 @@ function update(dt) {
   }
 }
 let netT = 0;
+
+// drone hum follows the nearest drone (curvature-aware falloff, see audio.js)
+function updateHum() {
+  const sp = view.sp, Vc = sp.inv(camera());
+  let best = null;
+  for (const dr of worldDrones(me.w).values()) {
+    const s = spatial(sp, Vc, sp.lift(pos(dr.M), DRONE.height * view.W.scale), view.W.scale);
+    if (!best || s.vol > best.vol) best = s;
+  }
+  droneHum(best ? best.vol : 0, best?.pan);
+}
 
 // ---------------------------------------------------------------- draw
 
