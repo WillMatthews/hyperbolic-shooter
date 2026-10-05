@@ -151,7 +151,25 @@ const SOUNDS = {
   hurt(o, t) { tone(o, t, 0.22, 0.3, 'sawtooth', 220, 70); noise(o, t, 0.15, 0.4, 'lowpass', 800, 200); },
   die(o, t) { tone(o, t, 0.9, 0.35, 'sawtooth', 400, 40); noise(o, t, 0.9, 0.5, 'lowpass', 2000, 100); },
   swap(o, t) { tone(o, t, 0.06, 0.1, 'triangle', 300, 520); noise(o, t, 0.03, 0.12, 'highpass', 4000); },
-  pickup(o, t) { [523, 784, 1047].forEach((f, i) => tone(o, t + i * 0.06, 0.22, 0.18, 'sine', f, f * 1.01)); },
+  // item pickups, Q3-ish: health a bright chime, mega a deep one, armour a
+  // metallic clank, a weapon a cha-chunk, ammo a click-clack, an empty gun a dry click
+  health(o, t) { [523, 784, 1047].forEach((f, i) => tone(o, t + i * 0.06, 0.22, 0.18, 'sine', f, f * 1.01)); },
+  mega(o, t) {
+    [131, 196, 262, 392].forEach((f, i) => tone(o, t + i * 0.07, 0.9, 0.22, 'sine', f, f * 1.005, 0.01));
+    tone(o, t, 1.1, 0.1, 'triangle', 65, 64, 0.02);
+  },
+  armor(o, t) {
+    noise(o, t, 0.05, 0.5, 'bandpass', 3200, 2200, 6);
+    for (const f of [410, 590, 870]) tone(o, t, 0.3, 0.09, 'square', f, f * 0.98);
+    noise(o, t + 0.09, 0.18, 0.35, 'bandpass', 1500, 900, 4);
+    tone(o, t + 0.09, 0.2, 0.25, 'sine', 160, 90);
+  },
+  weapon(o, t) {
+    for (const [d, f] of [[0, 1900], [0.13, 1200]]) { noise(o, t + d, 0.05, 0.5, 'bandpass', f, f * 0.7, 3); tone(o, t + d, 0.06, 0.25, 'square', f / 6, f / 10); }
+    tone(o, t + 0.13, 0.15, 0.3, 'sine', 110, 60);
+  },
+  ammo(o, t) { for (const d of [0, 0.07]) noise(o, t + d, 0.04, 0.35, 'bandpass', 2600 - d * 6000, 1600, 3); tone(o, t, 0.05, 0.1, 'square', 500, 350); },
+  noammo(o, t) { noise(o, t, 0.025, 0.35, 'bandpass', 3000, 2400, 5); tone(o, t, 0.02, 0.1, 'square', 900, 700); },
   portal(o, t) {
     noise(o, t, 0.7, 0.7, 'bandpass', 250, 2600, 4, 0.15);
     tone(o, t, 0.7, 0.15, 'sine', 220, 1400, 0.1);
@@ -161,6 +179,7 @@ const SOUNDS = {
   land(o, t) { tone(o, t, 0.18, 0.6, 'sine', 120, 42); noise(o, t, 0.14, 0.5, 'lowpass', 600, 120); },
 };
 SOUNDS.shot = SOUNDS.mg; // bots' projectile
+SOUNDS.pickup = SOUNDS.health;
 
 // kind: a SOUNDS key; vol: 0..1; pan: -1 (left) .. 1 (right); arg: passed to the voice
 export function sfx(kind, vol = 1, pan = 0, arg) {

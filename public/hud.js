@@ -3,7 +3,7 @@
 // the line-of-sight test that hides floating labels behind scenery.
 
 import { WORLDS, solidAt, pos, fmtK } from './geom.js';
-import { ARSENAL } from './shared.js';
+import { ARSENAL, ITEMS } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -126,17 +126,42 @@ export function drawDamageNumbers(dt, w, project) {
 
 // ---------------------------------------------------------------- readouts
 
-let lastHp = -1, lastLine = '';
+let lastHp = -1, lastAr = -1, lastLine = '';
 export function drawStats(me, name) {
   const hp = Math.max(0, Math.round(me.hp));
   if (hp !== lastHp) {
     lastHp = hp;
     $('hpnum').textContent = hp;
-    $('hpfill').style.width = `${hp}%`;
+    $('hpfill').style.width = `${Math.min(100, hp)}%`;
     $('hp').classList.toggle('low', hp < 30);
+    $('hp').classList.toggle('mega', hp > 100);
+  }
+  const ar = Math.max(0, Math.round(me.armor || 0));
+  if (ar !== lastAr) {
+    lastAr = ar;
+    $('arnum').textContent = ar;
+    $('arnum').className = ar > 100 ? 'r' : ar > 0 ? 'y' : '';
   }
   const line = `<b>${esc(name)}</b> &nbsp;score <b>${me.score}</b> &nbsp;K <b>${me.kills || 0}</b> &nbsp;D <b>${me.deaths}</b>`;
   if (line !== lastLine) { lastLine = line; $('scoreline').innerHTML = line; }
+}
+
+// Minimap icon for item `kind` at canvas point q: health a green cross, mega a
+// big blue disc, armour a shield-ish diamond, weapons a bright square, ammo a small one.
+const ICON = { mh: '#5c8cff', ra: '#ff4a3a', ya: '#ffd23a', h: '#5cff8a', mg: '#ffc84d', sg: '#ff7340', rl: '#ff4d33', lg: '#8cbfff', rg: '#59f2ff' };
+export function itemIcon(c, [x, y], kind) {
+  const it = ITEMS[kind];
+  c.fillStyle = ICON[kind] || ICON[it?.wep] || '#fff';
+  c.strokeStyle = 'rgba(0,0,0,0.6)';
+  c.lineWidth = 1;
+  c.beginPath();
+  if (kind === 'mh') c.arc(x, y, 5, 0, 7);
+  else if (kind === 'h') { c.rect(x - 4, y - 1.5, 8, 3); c.rect(x - 1.5, y - 4, 3, 8); }
+  else if (it?.type === 'armor') { c.moveTo(x, y - 5); c.lineTo(x + 4.5, y); c.lineTo(x, y + 5); c.lineTo(x - 4.5, y); c.closePath(); }
+  else if (it?.type === 'weapon') c.rect(x - 4, y - 4, 8, 8);
+  else c.rect(x - 2.5, y - 2.5, 5, 5);
+  c.fill();
+  if (it?.type !== 'health') c.stroke();
 }
 
 export function addFeed(msg) {

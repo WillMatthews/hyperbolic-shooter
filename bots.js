@@ -4,12 +4,13 @@
 // rockets are simulated here, relayed as 'shot', and detonate with a 'boom'
 // from which human victims work out their own splash (bots get theirs here).
 //
-// Each bot picks the nearest opponent and a weapon for the range, leads it
+// Each bot picks the nearest opponent and a weapon for the range (among those
+// it has ammo for), now and then heads for an item it wants, leads its target
 // from its observed velocity, holds fire while scenery blocks the geodesic to
 // it, and has its own skill (reaction time, aim noise and wobble, strafe rhythm).
 
 import { ORIGIN, mul, pos, walkable, solidAt } from './public/geom.js';
-import { PLAYER, ARSENAL, BOT_NAMES } from './public/shared.js';
+import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, newKit, useful } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
 
 const RL = ARSENAL.rl;
@@ -60,7 +61,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       id, ws: null, bot: true, name, color: colors[id % colors.length], w: W.key, M, m: Array.from(M),
       pitch: 0, y: 0, hp: PLAYER.maxHp, score: 0, deaths: 0, wep: 'mg', dead: false, protUntil: Date.now() + SPAWN_PROT,
       respawnT: 0, strafe: 1, strafeT: rand(1, 3), fireT: rand(0.6, 1.2), wander: 0, wepT: 0, burstT: rand(0.6, 1.4), wob: rand(0, 6),
-      skill: skillOf(), tgt: null, seen: 0, track: null, losT: 0, los: true,
+      skill: skillOf(), tgt: null, seen: 0, track: null, losT: 0, los: true, goal: null, goalT: rand(0.5, 2), ...newKit(),
     });
     feed(`${name} (bot) entered ${W.world.name.toLowerCase()} space`);
   }
@@ -90,6 +91,14 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     if (d > 0.8 && d < 3 && Math.random() < 0.25) return 'rl';
     return d > 2.6 ? 'rg' : d < 1.3 ? 'lg' : 'mg';
   }
+  // ...filtered to what b has ammo for: else the next best for the range
+  const usable = (b, k) => b.has[k] && b.ammo[k] >= 1;
+  function armedWeapon(b, d) {
+    const w = chooseWeapon(d);
+    if (usable(b, w)) return w;
+    const order = d > 2.6 ? ['rg', 'mg', 'rl', 'sg'] : d < 1.3 ? ['lg', 'sg', 'mg', 'rl', 'rg'] : ['mg', 'sg', 'rl', 'rg', 'lg'];
+    return order.find((k) => usable(b, k) && (k !== 'lg' || d < ARSENAL.lg.range * 0.9)) || null;
+  }
 
   // How far a ray from B gets before scenery stops it (curvature units).
   function traceLen(W, B, max) {
@@ -102,6 +111,9 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
   // Fire n rounds of b's weapon this tick along (yaw, pitch) from the eye.
   function fire(b, W, yaw, pitch, n) {
     const { sp } = W, sc = W.world.scale, sk = b.skill, key = b.wep, wep = ARSENAL[key];
+    n = Math.min(n, b.ammo[key] || 0);
+    if (!b.has[key] || n < 1) return;
+    b.ammo[key] -= n;
     const jit = () => rand(0.5, 1) * sk.noise * (Math.random() < 0.5 ? -1 : 1);
     // hitscan has no flight time to hide behind: add a slow tracking wobble
     const wob = wep.hitscan ? sk.wobble * (key === 'lg' ? 1.5 : 1) : 0;
@@ -177,6 +189,47 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     return true;
   }
 
+  // ---- item seeking: now and then a bot heads for something it wants (a
+  // weapon it lacks, armour, health when hurt, ammo when low), strafing there
+  // while it keeps shooting. Returns the goal's world point, or null.
+  const desire = (b, it) => {
+    if (it.type === 'weapon') return b.has[it.wep] ? (b.ammo[it.wep] < 5 ? 0.5 : 0) : 2;
+    if (it.type === 'armor') return b.armor < 100 ? (it.ar >= 100 ? 2 : 1) : 0;
+    if (it.type === 'health') return b.hp < 70 ? (it.cap > 100 ? 3 : 2) * (1.5 - b.hp / 100) : it.cap > 100 ? 1 : 0;
+    return b.has[it.wep] && b.ammo[it.wep] < 10 ? 0.7 : 0;
+  };
+  function seekItem(b, W, here, dt, fighting) {
+    const sites = W.layout.pickups;
+    if (b.goal) {
+      const s = b.goal.w === b.w && sites[b.goal.id];
+      if (s && (b.goal.t -= dt) > 0 && pickups.up(b.w, s.id) && useful(b, s.kind)) return pos(s.M);
+      if (s && b.goal.t <= 0) b.skipItem = s.id; // couldn't get there: try something else next
+      b.goal = null;
+      b.goalT = rand(1, 3);
+    }
+    if ((b.goalT -= dt) > 0) return null;
+    b.goalT = rand(1, 2.5);
+    if (fighting && b.hp >= 50 && Math.random() < 0.5) return null;
+    let best = null, bs = Infinity;
+    for (const s of sites) {
+      if (s.id === b.skipItem || !pickups.up(b.w, s.id) || !useful(b, s.kind)) continue;
+      const want = desire(b, ITEMS[s.kind]), d = W.sp.dist(here, pos(s.M)) / W.world.scale;
+      if (want > 0 && d < 6 && d / want < bs) { bs = d / want; best = s; }
+    }
+    b.skipItem = null;
+    if (!best) return null;
+    b.goal = { id: best.id, w: b.w, t: 8 };
+    return pos(best.M);
+  }
+
+  // Local move direction (fwd, side) towards world point g; with no target to
+  // face, the bot also turns towards it.
+  function steer(b, W, g, turn, dt) {
+    const sp = W.sp, q = sp.apply(sp.inv(b.M), g), x = q[0], z = -q[2], l = Math.hypot(x, z) || 1;
+    if (turn) b.M = mul(b.M, sp.rot(0, 2, clamp(Math.atan2(x, z), TURN * dt)));
+    return [z / l, x / l];
+  }
+
   function think(b, W, dt) {
     const { sp, world } = W, sc = world.scale, sk = b.skill;
     if (b.dead) {
@@ -186,6 +239,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       b.dead = false;
       b.hp = PLAYER.maxHp;
       b.track = null;
+      b.goal = null;
       b.protUntil = Date.now() + SPAWN_PROT;
       return;
     }
@@ -197,9 +251,9 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
 
     let fwd = 1, side = 0, speed = 0.6, yaw = 0, pitch = 0, shotClear = null;
     b.wob += dt * rand(1.6, 3);
-    if (tgt && ((b.wepT -= dt) <= 0 || b.seen === dt)) {
-      const w = chooseWeapon(tgt.d / sc);
-      if (w !== b.wep) { b.wep = w; b.fireT = Math.max(b.fireT, 0.25); }
+    if (tgt && ((b.wepT -= dt) <= 0 || b.seen === dt || !usable(b, b.wep))) {
+      const w = armedWeapon(b, tgt.d / sc);
+      if (w && w !== b.wep) { b.wep = w; b.fireT = Math.max(b.fireT, 0.25); }
       b.wepT = rand(1.2, 2.5);
     }
     const wep = ARSENAL[b.wep];
@@ -255,6 +309,9 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       b.pitch *= 0.9;
     }
 
+    const goal = seekItem(b, W, here, dt, !!tgt);
+    if (goal) { [fwd, side] = steer(b, W, goal, !tgt, dt); speed = 1; }
+
     if (fwd || side) {
       // PLAYER.speed is the players' Q3 run speed (320 qu/s), so full-speed bots keep up
       const step = (PLAYER.speed * sc * speed * dt) / Math.hypot(fwd, side);
@@ -285,7 +342,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
         fire(b, W, yaw, pitch, wep.hitscan ? n : 1);
       }
     } else if (b.fireT < 0) b.fireT = 0;
-    if (b.hp < PLAYER.maxHp) W.layout.pickups.forEach((s) => pickups.take(b, s.id));
+    W.layout.pickups.forEach((s) => pickups.take(b, s.id)); // whatever it walks over and can use
   }
 
   // Bot rockets. Humans in the blast compute their own splash from the
@@ -336,6 +393,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     // called by damage() when a bot's hp runs out
     died(b) {
       b.dead = true;
+      b.wep = 'mg';
       b.respawnT = RESPAWN;
     },
   };
