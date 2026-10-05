@@ -9,6 +9,7 @@ import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, ann
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
 import { initSettings, refreshMenu } from './menu.js';
+import { initAnnouncer, onAnnounce, setAnnouncer, joined, announcerDebug } from './announcer.js';
 import { pmove, applyKnock, speedQu } from './movement.js';
 import { createClock, sample, trim, lean, r6 } from './netcode.js';
 
@@ -30,7 +31,7 @@ let sparks = [];                            // {w, B, age, life, v, rgb}
 let pickups = {};                           // world key → [available, …]
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
-const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1 };
+const settings = { sens: 1, fov: 100, vol: 0.8, dmgnums: 1, announcer: 1 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
 let protT = 0;                              // spawn protection left
@@ -126,6 +127,7 @@ function onMsg(msg) {
   switch (msg.t) {
     case 'welcome':
       myId = msg.id; myColor = msg.color;
+      joined();
       break;
     case 'snap': {
       // spatial state goes into a per-player buffer, rendered interpolated (see interpolate())
@@ -188,6 +190,9 @@ function onMsg(msg) {
     }
     case 'feed':
       hud.addFeed(msg);
+      break;
+    case 'announce':
+      onAnnounce(msg);
       break;
     case 'leave':
       remotes.delete(msg.id);
@@ -534,7 +539,8 @@ function frame(now) {
 
 if (!gl || !main) $('menu-error').textContent = 'This game needs WebGL2.';
 else {
-  initSettings(settings, (s) => setVolume(s.vol));
+  initAnnouncer(() => myId);
+  initSettings(settings, (s) => { setVolume(s.vol); setAnnouncer(s.announcer); });
   initWeapons({
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
@@ -549,7 +555,7 @@ else {
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+window.hypo = { clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, announcer: announcerDebug, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me) }),
   knock: (from, strength) => applyKnock(view, me, from, strength),
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };

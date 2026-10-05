@@ -1,5 +1,5 @@
 // Menu: world cards with a live "who is here" line, and the settings panel
-// (mouse sensitivity, field of view, master volume, damage numbers) saved to localStorage.
+// (mouse sensitivity, field of view, master volume, damage numbers, announcer) saved to localStorage.
 
 import { WORLDS, fmtK } from './geom.js';
 
@@ -12,6 +12,7 @@ const SLIDERS = [
   { k: 'fov', label: 'field of view', min: 60, max: 120, step: 1, fmt: (v) => `${v}°` },
   { k: 'vol', label: 'master volume', min: 0, max: 1, step: 0.05, fmt: (v) => `${Math.round(v * 100)}%` },
   { k: 'dmgnums', label: 'damage numbers', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
+  { k: 'announcer', label: 'announcer', min: 0, max: 1, step: 1, fmt: (v) => (v ? 'on' : 'off') },
 ];
 
 // Load saved settings into `settings`, build the panel, call onChange after every edit.
