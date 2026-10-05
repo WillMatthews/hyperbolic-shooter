@@ -15,11 +15,11 @@
 // The match (match.js) decides how many bots each world gets, when they may
 // move and shoot (live), and what they spawn with (kit).
 
-import { ORIGIN, mul, pos, solidAt, TOWER_H } from './public/geom.js';
+import { ORIGIN, mul, pos, solidAt, walkable, propNear, TOWER_H } from './public/geom.js';
 import { PLAYER, ARSENAL, BOT_NAMES, ITEMS, useful } from './public/shared.js';
 import { lean, r6, rayHit } from './public/netcode.js';
 import { pmove } from './public/movement.js';
-import { raySegments } from './public/portalgeo.js';
+import { raySegments, blocked } from './public/portalgeo.js';
 import { tally } from './match.js';
 
 const RL = ARSENAL.rl;
@@ -64,7 +64,7 @@ export const BOT_SKILL = Math.max(1, Math.min(5, Math.round(+process.env.HYPO_BO
 
 // count(w): bots wanted in world w while a human plays there; live(): may bots
 // move and shoot; kit(): a spawn loadout
-export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, newId, colors, count, live, kit }) {
+export function createBots({ worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId, colors, count, live, kit }) {
   let rockets = []; // {w, B, age, owner, bid}
   let seq = 0, level = BOT_SKILL;
   const stats = { fired: { mg: 0, lg: 0, rg: 0, rl: 0 }, hits: { mg: 0, lg: 0, rg: 0, rl: 0 }, losBlocked: 0 };
@@ -192,6 +192,10 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       if (!wep.pierce && found.length) { hit.push(found[0]); g.len = found[0].along; segs.length = i + 1; break; }
       hit.push(...found);
     }
+    // a ray stopped by scenery that turns out to be a barrel damages it
+    const end = segs.at(-1), ew = worlds[end.w], ep = ew.sp.apply(end.B, [0, 0, -ew.sp.S(end.len), ew.sp.C(end.len)]);
+    const keg = (wep.pierce || !hit.length) && propNear(ew.sp, ew.tiling, ep, 0.06 * ew.W.scale, 'barrel');
+    if (keg) barrels.hit(end.w, keg.id, wep.dmg * n, b);
     const hops = segs.length > 1 ? [segs.slice(1).map((g) => ({ w: g.w, f: lean(g.B), len: r6(g.len) }))] : undefined;
     broadcast({ t: 'fire', id: b.id, w: b.w, wep: key, frames: [lean(B)], lens: [r6(segs[0].len)], hops });
     tally(b, key, n, hit.length ? n : 0);
@@ -366,16 +370,37 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     } else if (sk.bhop) {
       cmd.jump = true;
       cmd.side = b.hopSide;
-      if (b.y > 0) turn += b.hopSide * 1.4 * dt;
+      if (!b.ground) turn += b.hopSide * 1.4 * dt;
     }
     b.M = mul(b.M, sp.rot(0, 2, turn));
     b.pitch *= 0.9;
+  }
+
+  // Simple prop avoidance (no navigation): if the way ahead is blocked, hop
+  // onto it when it is low enough, else steer round it to the side that is
+  // clear, sticking to that side for a while.
+  function avoid(b, W, cmd, dt) {
+    const L = Math.hypot(cmd.fwd, cmd.side);
+    if (!L) return;
+    const { sp } = W, sc = W.W.scale, T = W.tiling, r = 0.24 * sc;
+    const free = (x, z, y) => { const p = pos(mul(b.M, sp.transl([x * r, 0, z * r]))); return walkable(sp, T, p, sc, y) && !blocked(W, p); };
+    const wx = cmd.side / L, wz = -cmd.fwd / L;
+    if ((b.avoidT -= dt) <= 0) b.avoidS = 0;
+    if (free(wx, wz, b.y)) return;
+    if (b.ground && free(wx, wz, b.y + 0.18 * sc)) { cmd.jump = true; return; }
+    const s0 = b.avoidS || (Math.random() < 0.5 ? 1 : -1);
+    for (const s of [s0, -s0])
+      for (const a of [0.7, 1.3, 1.9]) {
+        const c = Math.cos(a * s), si = Math.sin(a * s), x = wx * c - wz * si, z = wx * si + wz * c;
+        if (free(x, z, b.y)) { b.avoidS = s; b.avoidT = 0.6; cmd.side = x; cmd.fwd = -z; return; }
+      }
   }
 
   // Q3 pmove, as humans move. Bots stay in their world: a step through a
   // portal opening is undone and bounces back.
   function move(b, W, dt, cmd, hasTgt) {
     const { sp } = W, sc = W.W.scale, h = dt / SUBSTEPS;
+    avoid(b, W, cmd, dt);
     for (let i = 0; i < SUBSTEPS; i++) {
       const save = { M: b.M, vx: b.vx, vz: b.vz, vy: b.vy, y: b.y };
       const ev = pmove(W, b, h, cmd);
@@ -387,7 +412,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
     }
     // stuck on scenery: flip the strafe, or turn away when roaming
     const slow = Math.hypot(b.vx, b.vz) < 0.3 * PLAYER.speed * sc;
-    b.stuckT = (cmd.fwd || cmd.side) && slow && b.y === 0 ? b.stuckT + dt : 0;
+    b.stuckT = (cmd.fwd || cmd.side) && slow && b.ground ? b.stuckT + dt : 0;
     if (b.stuckT > 0.3) {
       b.stuckT = 0;
       b.strafe = -b.strafe;
@@ -506,6 +531,7 @@ export function createBots({ worlds, players, broadcast, damage, hurt, feed, pic
       const dmg = Math.round(RL.dmg * (1 - d / R) * (v.id === r.owner ? SELF_SPLASH : 1));
       if (dmg > 0) { stats.hits.rl++; damage(v, dmg, owner, 'rl'); }
     }
+    barrels.splash(r.w, p, R, RL.dmg, owner);
   }
 
   if (process.env.HYPO_BOT_STATS) setInterval(() => console.log('bots', JSON.stringify(stats)), 5000).unref();

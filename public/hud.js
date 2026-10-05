@@ -168,7 +168,9 @@ export function addFeed(msg) {
   const d = document.createElement('div'), k = msg.kill;
   if (k) {
     const who = (p) => `<b style="color:${esc(p.color)}">${esc(p.name)}</b>`;
-    d.innerHTML = k.a
+    d.innerHTML = k.a && k.wep === 'barrel'
+      ? `${who(k.a)} ▸ ${who(k.v)} <span class="wep">(barrel)</span>`
+      : k.a
       ? `${who(k.a)} <span class="wep">${esc(wepName(k.wep))}</span> ${who(k.v)}`
       : `<span class="wep">${esc(wepName(k.wep))}</span> ${who(k.v)}`;
   } else {

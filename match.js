@@ -26,7 +26,7 @@ export function tally(p, wep, shots, hits) {
   a[0] += hits; a[1] += shots;
 }
 
-export function createMatch({ clients, players, colors, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer }) {
+export function createMatch({ clients, players, colors, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels }) {
   let phase = 'lobby', phaseEnd = 0, host = null, startWorld = 'E', results = null, lastSync = 0;
   let settings = { ...DEFAULT_SETTINGS, botSkill: bots.defaultSkill };
   const cut = {}; // world → bots the host kicked this match
@@ -62,6 +62,7 @@ export function createMatch({ clients, players, colors, send, toAll, broadcast, 
     called.clear();
     results = null;
     pickups.reset(itemsOn(settings));
+    barrels?.reset();
     bots.setSkill(settings.botSkill);
     announcer.reset();
     phase = 'countdown';

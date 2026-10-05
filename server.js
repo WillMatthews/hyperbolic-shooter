@@ -13,12 +13,13 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { WORLDS, Space, buildTiling, pos } from './public/geom.js';
-import { layout, MAX_DMG, PLAYER, ARSENAL } from './public/shared.js';
+import { layout, MAX_DMG, PLAYER, ARSENAL, BARREL, propSig } from './public/shared.js';
 import { SNAP_HZ, lean, r6, sample, trim, rayHit } from './public/netcode.js';
 import { setWorldLookup, portalEnd } from './public/portalgeo.js';
 import { createBots } from './bots.js';
 import { createPickups, absorb } from './pickups.js';
 import { createAnnouncer } from './announcer.js';
+import { createBarrels } from './barrels.js';
 import { createMatch, tally } from './match.js';
 import { kitFor, INF_AMMO } from './public/modes.js';
 
@@ -103,7 +104,7 @@ const killFeed = (text, a, v, wep) => broadcast({ t: 'feed', text, kill: { a: a 
 function damage(victim, dmg, attacker, wep, info) {
   if (dmg <= 0 || victim.hp <= 0 || victim.dead || !match.live() || !players.has(victim.id)) return;
   const rules = match.rules();
-  if (rules.only && wep !== rules.only) return;
+  if (rules.only && wep !== rules.only && wep !== 'barrel') return; // instagib: rails, and barrels the rails set off
   if (wep === 'rl' && attacker && attacker !== victim && Date.now() - (attacker.rlHitT || 0) > 100) { attacker.rlHitT = Date.now(); tally(attacker, 'rl', 0, 1); }
   if (rules.oneHit && attacker && attacker !== victim) victim.hp = 0;
   else victim.hp -= absorb(victim, dmg); // armour first
@@ -120,7 +121,7 @@ function damage(victim, dmg, attacker, wep, info) {
   } else if (attacker) {
     attacker.score += 1;
     attacker.kills = (attacker.kills || 0) + 1;
-    killFeed(`${attacker.name} ▸ ${victim.name}`, attacker, victim, wep);
+    killFeed(`${attacker.name} ▸ ${victim.name}${wep === 'barrel' ? ' (barrel)' : ''}`, attacker, victim, wep);
   }
   announcer.kill(attacker, victim, wep, info);
   send(victim.ws, { t: 'died', by: attacker?.id ?? null, byName: attacker?.name ?? 'the void', wep });
@@ -190,7 +191,9 @@ function onFire(shooter, msg) {
   const hopsOut = segs.some((s) => s.length > 1) ? segs.map((s) => s.slice(1).map((g) => ({ w: g.w, f: lean(g.B), len: r6(g.len) }))) : undefined;
   broadcast({ t: 'fire', id: shooter.id, w: msg.w, wep: msg.wep, frames: frames.map(lean), lens: lens.map(r6), hops: hopsOut }, shooter.id);
 
-  const hits = Array.isArray(msg.hits) ? msg.hits : [];
+  const all = Array.isArray(msg.hits) ? msg.hits : [];
+  barrelClaims(shooter, msg, wep, segs, all.filter((h) => h?.barrel !== undefined));
+  const hits = all.filter((h) => h?.barrel === undefined);
   if (!hits.length) return void tally(shooter, msg.wep, frames.length, 0);
   if (hits.length > (msg.wep === 'rg' ? 16 : wep.pellets)) return void bad('count');
   let rt = +msg.rt;
@@ -225,11 +228,35 @@ function onFire(shooter, msg) {
   for (const [v, dmg] of total) { const i = info.get(v); hurt(v, dmg, shooter, msg.wep, i.from, i); }
 }
 
-// ---------------------------------------------------------------- bots + pickups
+// Hitscan claims on barrels: {barrel: id, w?, dmg} per pellet that ended on
+// one. Barrels don't move, so no rewind: the claimed ray segment in that world
+// must end (within BARREL_TOL) at the barrel.
+const BARREL_TOL = 0.25;
+function barrelClaims(shooter, msg, wep, segs, claims) {
+  if (!claims.length || claims.length > wep.pellets) return void (claims.length && bad('barrel'));
+  const sum = new Map();
+  for (const h of claims) {
+    const w = h.w ?? msg.w, id = +h.barrel, dmg = +h.dmg;
+    if (!isWorld(w) || !barrels.alive(w, id) || !(dmg > 0) || dmg > wep.dmg + 1e-6) { bad('barrel'); continue; }
+    const W = worlds[w], sc = W.world.scale, c = barrels.centre(w, id), tol = (BARREL_TOL + BARREL.r) * sc;
+    const ok = segs.flat().some((g) => {
+      if (g.w !== w) return false;
+      const along = rayHit(W.sp, g.B, g.len + tol, c, tol);
+      return along >= 0 && Math.abs(along - g.len) < tol;
+    });
+    if (!ok) { bad('barrel'); continue; }
+    sum.set(`${w}:${id}`, { w, id, dmg: (sum.get(`${w}:${id}`)?.dmg || 0) + dmg });
+  }
+  for (const { w, id, dmg } of sum.values()) barrels.hit(w, id, dmg, shooter);
+}
+
+// ---------------------------------------------------------------- bots + pickups, barrels
+
+const barrels = createBarrels({ worlds, players, broadcast, damage });
 
 const pickups = createPickups(worlds);
 const bots = createBots({
-  worlds, players, broadcast, damage, hurt, feed, pickups, newId: () => nextId++, colors: COLORS,
+  worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId: () => nextId++, colors: COLORS,
   count: (w) => match.botCount(w), live: () => match.live(), kit: () => kitFor(match.settings),
 });
 
@@ -247,7 +274,7 @@ function unspawn(c, quiet) {
   broadcast({ t: 'leave', id: c.id });
   if (!quiet) feed(`${c.name} left the match`);
 }
-const match = createMatch({ clients, players, colors: COLORS, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer });
+const match = createMatch({ clients, players, colors: COLORS, send, toAll, broadcast, feed, spawn, unspawn, bots, pickups, announcer, barrels });
 
 // The inventory goes to its owner only (the snapshot stays lean). Clients
 // predict their own ammo use, so this is sent on pickups, damage to armour,
@@ -259,6 +286,7 @@ const sendInv = (p) => send(p.ws, { t: 'inv', hp: p.hp, armor: p.armor, ammo: p.
 function tick(dt) {
   match.tick();
   bots.tick(dt);
+  barrels.tick();
   if (!players.size) return;
   const only = match.rules().only;
   if (only) for (const p of players.values()) p.ammo[only] = INF_AMMO;
@@ -271,6 +299,7 @@ function tick(dt) {
     ts,
     p: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, w: p.w, m: p.m && lean(p.m), pitch: r6(p.pitch), y: r6(p.y), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, wep: p.wep, bot: !!p.bot, dead: !!p.dead })),
     k: pickups.snapshot(),
+    bd: barrels.snapshot(),
   });
 }
 setInterval(() => tick(TICK), TICK * 1000);
@@ -338,7 +367,7 @@ wss.on('connection', (ws) => {
     if (msg.t === 'join' && !me) {
       me = { id: nextId++, ws, name: String(msg.name || 'anon').replace(/\s+/g, ' ').trim().slice(0, 16) || 'anon' };
       match.join(me);
-      send(ws, { t: 'welcome', id: me.id, color: me.color });
+      send(ws, { t: 'welcome', id: me.id, color: me.color, props: Object.fromEntries(Object.values(worlds).map((W) => [W.key, propSig(W.layout.props)])) });
       feed(`${me.name} joined`);
       return;
     }
@@ -383,6 +412,8 @@ wss.on('connection', (ws) => {
           if (booms.size > 2000) booms.clear();
           booms.set(str(msg.bid, 40), { far: +msg.far || 0, ported: msg.ported === true, K: worlds[msg.w].world.K });
           broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: str(msg.bid, 40), wep: 'rl' }, me.id);
+          const W = worlds[msg.w];
+          barrels.splash(msg.w, W.sp.norm(msg.p), ARSENAL.rl.splash * W.world.scale, ARSENAL.rl.dmg, me);
         }
         break;
       }

@@ -2,7 +2,7 @@
 // One WorldView per geometry, built lazily and cached (portals need several).
 
 import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos } from './geom.js';
-import { layout, PLAYER, PICKUP, PORTAL, ITEMS } from './shared.js';
+import { layout, PLAYER, PICKUP, PORTAL, ITEMS, BARREL } from './shared.js';
 import { Builder, draw, R } from './render.js';
 
 const WHITE = [1, 1, 1];
@@ -157,6 +157,17 @@ export class WorldView {
       }
     }
 
+    // props: one mesh per distinct shape; footprint outlines for the minimap
+    const propMesh = new Map();
+    for (const P of this.L.props) {
+      const k = `${P.kind}:${P.dims.join(',')}:${P.variant || ''}`;
+      if (!propMesh.has(k)) propMesh.set(k, buildProp(sp, sc, P));
+      P.mesh = propMesh.get(k);
+      P.mat = MAT[P.kind];
+      const [w, , d] = P.dims;
+      P.outline = P.kind === 'barrel' ? [pos(P.M)] : [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => pos(mul(P.M, sp.transl([(a * w * sc) / 2, 0, (b * d * sc) / 2]))));
+    }
+
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
       avatar: avatar.mesh(), bullet: bullet.mesh(), orb, mega, pad: pad.mesh(),
@@ -178,7 +189,24 @@ export class WorldView {
     for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2 });
     const g = 0.75 + 0.25 * Math.sin(performance.now() / 160);
     for (const p of this.L.pads) draw(meshes.pad, p.M, [1, 0.55 * g + 0.3, 0.2 * g], { glow: 1, cull });
+    this.drawProps();
     this.drawPortals();
+  }
+
+  // Crates, walls, platforms, ramps, bridges and live barrels. A barrel that
+  // has just respawned rises out of the floor (P.popAt, performance.now ms).
+  drawProps(now = performance.now()) {
+    const sp = this.sp, sc = this.W.scale;
+    for (const P of this.L.props) {
+      if (P.dead) continue;
+      let M = P.M;
+      if (P.popAt) {
+        const e = Math.min(1, (now - P.popAt) / 350);
+        if (e >= 1) P.popAt = 0;
+        else M = mul(M, sp.trans(1, -((1 - e) ** 2) * BARREL.h * sc));
+      }
+      draw(P.mesh, M, WHITE, { cull: P.rad + 0.1 * sc, mat: P.mat });
+    }
   }
 
   // Arches always; a flat glowing film over the opening only where no real
@@ -228,6 +256,108 @@ export class WorldView {
   }
 }
 
+// ---------------------------------------------------------------- prop meshes
+//
+// Modelled in the prop's local flat coordinates (player units) and mapped
+// through Fermi coordinates by Builder, exactly as geom.js tests them, so a
+// deck drawn at height h is the surface you stand on. opts.mat is a material
+// hint for the shader (ignored where there is no material system).
+
+const MAT = { box: 'crate', wall: 'metal', platform: 'concrete', ramp: 'concrete', bridge: 'metal', barrel: 'hazard' };
+const WOOD = [0.66, 0.47, 0.27], WOOD_D = [0.42, 0.28, 0.15], STEEL = [0.56, 0.6, 0.66], STEEL_D = [0.32, 0.34, 0.4];
+const CONC = [0.72, 0.7, 0.66], CONC_D = [0.5, 0.48, 0.45], HAZ = [1, 0.78, 0.15], RED = [0.78, 0.13, 0.1];
+
+// subdivisions so long faces follow the curvature
+const subdiv = (sc, len) => Math.max(1, Math.min(6, Math.ceil(len * sc * 3)));
+
+// a crate: lighter body with darker framing along every edge
+function crate(b, sc, x0, x1, y0, y1, z0, z1) {
+  const n = subdiv(sc, Math.max(x1 - x0, z1 - z0)), t = Math.min(0.025, (x1 - x0) / 8), o = 0.004;
+  b.box(x0, x1, y0, y1, z0, z1, WOOD, n);
+  for (const x of [x0 - o, x1 - t + o]) for (const z of [z0 - o, z1 - t + o]) b.box(x, x + t, y0, y1, z, z + t, WOOD_D);
+  for (const y of [y0, y1 - t + o]) {
+    for (const z of [z0 - o, z1 - t + o]) b.box(x0 - o, x1 + o, y, y + t, z, z + t, WOOD_D, n);
+    for (const x of [x0 - o, x1 - t + o]) b.box(x, x + t, y, y + t, z0 - o, z1 + o, WOOD_D, n);
+  }
+  // a diagonal brace on the two big faces
+  for (const z of [z0 - o * 0.5, z1 + o * 0.5]) {
+    const c = [(x0 + x1) / 2, (y0 + y1) / 2, z], dx = (x1 - x0) / 2 - t, dy = (y1 - y0) / 2 - t, w = t * 0.7;
+    b.flatTri([c[0] - dx, c[1] - dy + w, z], [c[0] - dx, c[1] - dy - w * 0.2, z], [c[0] + dx, c[1] + dy - w, z], WOOD_D, [c[0], c[1], (z0 + z1) / 2]);
+    b.flatTri([c[0] - dx, c[1] - dy + w, z], [c[0] + dx, c[1] + dy - w, z], [c[0] + dx, c[1] + dy + w * 0.2, z], WOOD_D, [c[0], c[1], (z0 + z1) / 2]);
+  }
+}
+
+function buildProp(sp, sc, P) {
+  const b = new Builder(sp, sc), [w, h, d] = P.dims, x = w / 2, z = d / 2;
+  switch (P.kind) {
+    case 'box':
+      for (const a of P.parts) crate(b, sc, a.x0, a.x1, a.y0, a.ya, a.z0, a.z1);
+      break;
+    case 'wall': {
+      const n = subdiv(sc, w);
+      b.box(-x, x, 0, h - 0.03, -z, z, STEEL, n);
+      b.box(-x - 0.006, x + 0.006, h - 0.03, h, -z - 0.006, z + 0.006, STEEL_D, n); // cap
+      for (let i = 1; i < 6; i++) { const px = -x + (2 * x * i) / 6; b.box(px - 0.008, px + 0.008, 0, h - 0.03, -z - 0.004, z + 0.004, STEEL_D); } // ribs
+      b.box(-x - 0.004, x + 0.004, 0.02, 0.05, -z - 0.005, z + 0.005, HAZ, n); // kick stripe
+      break;
+    }
+    case 'platform':
+    case 'bridge': {
+      const deck = 0.06, n = subdiv(sc, Math.max(w, d));
+      b.box(-x, x, h - deck, h, -z, z, P.kind === 'bridge' ? STEEL : CONC, n);
+      // hazard trim round the deck edge
+      if (P.kind === 'platform')
+        for (const s of [-1, 1]) {
+          const lo = (v) => Math.min(s * v - s * 0.02, s * v + s * 0.004), hi = (v) => Math.max(s * v - s * 0.02, s * v + s * 0.004);
+          b.box(-x - 0.004, x + 0.004, h - 0.012, h + 0.003, lo(z), hi(z), HAZ, n);
+          b.box(lo(x), hi(x), h - 0.012, h + 0.003, -z - 0.004, z + 0.004, HAZ, n);
+        }
+      if (P.kind === 'platform') for (const a of P.parts.slice(1)) b.box(a.x0, a.x1, 0, a.ya, a.z0, a.z1, CONC_D, 2);
+      else {
+        // side rails: posts and a top bar (visual only: you can fall off)
+        const posts = Math.max(2, Math.round(w / 0.22));
+        for (const s of [-1, 1]) {
+          for (let i = 0; i <= posts; i++) { const px = -x + (2 * x * i) / posts; b.box(px - 0.008, px + 0.008, h, h + 0.12, s * (z - 0.016), s * (z - 0.002), STEEL_D); }
+          b.box(-x, x, h + 0.11, h + 0.13, s * (z - 0.02), s * z, HAZ, n);
+          b.box(-x, x, h - deck - 0.03, h - deck, s * (z - 0.03), s * z, STEEL_D, n); // girder
+        }
+      }
+      break;
+    }
+    case 'ramp': {
+      // wedge rising to h at z = -d/2, with grip ridges across the slope
+      const n = subdiv(sc, d), c = [0, h / 3, -z / 3], y = (zz) => (h * (z - zz)) / d;
+      const A = [-x, 0, z], B = [x, 0, z], C = [x, h, -z], D = [-x, h, -z], E = [-x, 0, -z], Fp = [x, 0, -z];
+      b.flatTri(A, B, C, CONC, c, n); b.flatTri(A, C, D, CONC, c, n);   // slope
+      b.flatTri(E, Fp, C, CONC_D, c, n); b.flatTri(E, C, D, CONC_D, c, n); // back
+      b.flatTri(A, E, D, CONC_D, c, n); b.flatTri(B, Fp, C, CONC_D, c, n); // sides
+      for (let zz = z - 0.08; zz > -z + 0.04; zz -= 0.08) {
+        const q = (zx, dy) => [zx[0], y(zx[1]) + dy, zx[1]];
+        b.flatTri(q([-x + 0.02, zz], 0.008), q([x - 0.02, zz], 0.008), q([x - 0.02, zz - 0.02], 0.008), STEEL_D, [0, -1, 0], subdiv(sc, w));
+        b.flatTri(q([-x + 0.02, zz], 0.008), q([x - 0.02, zz - 0.02], 0.008), q([-x + 0.02, zz - 0.02], 0.008), STEEL_D, [0, -1, 0], subdiv(sc, w));
+      }
+      for (const s of [-1, 1]) b.flatTri([s * x * 1.01, 0.004, z], [s * x * 1.01, h + 0.004, -z], [s * x * 1.01, h - 0.02, -z], HAZ, [0, 0, 0]);
+      break;
+    }
+    case 'barrel': {
+      const N = 14, r = x, ring = (t, yy, rr = r) => [rr * Math.cos(t), yy, rr * Math.sin(t)];
+      const bands = [[0, 0.03, RED], [0.03, 0.09, RED], [0.09, 0.14, null], [0.14, h - 0.02, RED], [h - 0.02, h, [0.5, 0.08, 0.06]]];
+      for (let i = 0; i < N; i++) {
+        const a = (i / N) * 2 * Math.PI, bb = ((i + 1) / N) * 2 * Math.PI;
+        for (const [y0, y1, col0] of bands) {
+          const col = col0 || (i % 2 ? HAZ : [0.12, 0.1, 0.08]), rr = y1 <= 0.03 || y0 >= h - 0.02 ? r * 1.04 : r;
+          b.flatTri(ring(a, y0, rr), ring(bb, y0, rr), ring(bb, y1, rr), col, [0, (y0 + y1) / 2, 0]);
+          b.flatTri(ring(a, y0, rr), ring(bb, y1, rr), ring(a, y1, rr), col, [0, (y0 + y1) / 2, 0]);
+        }
+        b.flatTri([0, h, 0], ring(a, h), ring(bb, h), [0.55, 0.1, 0.08], [0, 0, 0]);
+      }
+      b.box(-0.012, 0.012, h, h + 0.012, r * 0.4, r * 0.65, STEEL_D); // filler cap
+      break;
+    }
+  }
+  return b.mesh();
+}
+
 // an item's signature colour (base glow, armour tint, minimap)
 const WEP_RGB = { mg: [1, 0.78, 0.3], sg: [1, 0.45, 0.25], rl: [1, 0.3, 0.2], lg: [0.55, 0.75, 1], rg: [0.35, 0.95, 1] };
 export function itemRGB(kind) {
@@ -240,6 +370,7 @@ export function itemRGB(kind) {
 }
 
 const cache = new Map();
+export const builtWorlds = () => cache.values();
 export function getWorld(key) {
   if (!cache.has(key)) cache.set(key, new WorldView(key));
   return cache.get(key);

@@ -10,8 +10,8 @@
 // relays the rays to everyone else for visuals. Rockets are detonated by their
 // shooter ('boom'); each client then works out its own splash and knockback.
 
-import { ident, mul, pos, solidAt, TOWER_H } from './geom.js';
-import { ARSENAL, ARSENAL_ORDER } from './shared.js';
+import { ident, mul, pos, solidAt, propNear, TOWER_H } from './geom.js';
+import { ARSENAL, ARSENAL_ORDER, BARREL } from './shared.js';
 import { gl, Builder, beginPass, draw } from './render.js';
 import { getWorld } from './world.js';
 import { sfx, sfxAt, loop } from './audio.js';
@@ -167,10 +167,12 @@ function trace(v0, B0, wep) {
       if (t >= 0 && t < g.len) found.push({ id, t, w: g.w, p: rayPoint(sp, g.B, t), head: b >= 0 && b <= t });
     }
     found.sort((x, y) => x.t - y.t);
-    if (!wep.pierce && found.length) { hits.push(found[0]); g.len = found[0].t; segs.length = i + 1; break; }
+    if (!wep.pierce && found.length) { hits.push(found[0]); g.len = found[0].t; segs.length = i + 1; return { segs, hits }; }
     hits.push(...found);
   }
-  return { segs, hits };
+  // stopped by scenery: was it a barrel?
+  const g = segs.at(-1), keg = propNear(g.v.sp, g.v.T, rayPoint(g.v.sp, g.B, g.len), 0.03 * g.v.W.scale, 'barrel');
+  return { segs, hits, keg: keg && { barrel: keg.id, w: g.w } };
 }
 
 // The visible ray starts at the gun, not the eye: offset by MUZ and bent so it
@@ -231,6 +233,7 @@ export function fireWeapon() {
     const tr = trace(v, F, wep);
     lens.push(tr.segs[0].len);
     hops.push(tr.segs.slice(1).map((g) => ({ w: g.w, f: Array.from(g.B), len: g.len })));
+    if (tr.keg) hits.push({ ...tr.keg, dmg: wep.dmg });
     for (const h of tr.hits) {
       hits.push(h.head ? { id: h.id, dmg: wep.dmg, head: true } : { id: h.id, dmg: wep.dmg });
       const o = dmgBy.get(h.id);
@@ -314,7 +317,13 @@ export function stepRocket(b, dt) {
     b.smokeT = 0.018;
     fx.puff(b.w, pos(mul(b.B, sp.trans(2, 0.08 * sc))), 0.04, [0.45, 0.43, 0.42], 1, 0.5);
   }
-  const bp = pos(b.B), solid = solidAt(sp, v.T, bp, sc);
+  // sampled along the step too, so a fast rocket can't skip through a thin prop
+  const n = Math.ceil((wep.speed * dt) / 0.04), bp = pos(b.B);
+  let solid = false;
+  for (let i = 1; i <= n && !solid; i++) {
+    const q = i === n ? bp : sp.norm(prev.map((x, k) => x + ((bp[k] - x) * i) / n));
+    solid = solidAt(sp, v.T, q, sc);
+  }
   if (b.owner !== G.myId) { if (solid) b.dead = true; return; }
   const near = (c, r) => sp.dist(bp, c) < r + 0.06 * sc;
   let at = solid ? prev : b.age >= wep.life ? bp : null;
@@ -364,8 +373,33 @@ function onBoom(msg) {
     }
 }
 
+// A barrel went off (server-side): a bigger blast, then my own splash and
+// knockback like a rocket's, credited to whoever set it off. Bots are the server's.
+function onBarrel(msg) {
+  const v = getWorld(msg.w), sp = v.sp, sc = v.W.scale, me = G.me, p = sp.norm(msg.p);
+  const P = v.L.props[msg.id];
+  if (P?.kind === 'barrel') P.dead = true;
+  booms.push({ w: msg.w, M: sp.transl(sp.log(p)), age: 0 });
+  fx.flash(msg.w, p, 1.1, [1, 0.9, 0.65], 0.3);
+  fx.flash(msg.w, p, 0.55, [1, 0.4, 0.1], 0.6);
+  fx.sparks(msg.w, p, 40, [1, 0.6, 0.2], 4, 0.6);
+  fx.gibs(msg.w, sp.transl(sp.log(sp.foot(p))), [0.78, 0.13, 0.1], 0.05 * sc);
+  for (let i = 0; i < 10; i++) {
+    const q = sp.apply(mul(mul(sp.transl(sp.log(p)), sp.rot(0, 2, Math.random() * TAU)), sp.rot(1, 2, Math.random() * 3 - 1.5)), [0, 0, -sp.S(0.15 * sc), sp.C(0.15 * sc)]);
+    fx.puff(msg.w, q, 0.2, [0.22, 0.2, 0.2], 1.5, 0.8);
+  }
+  if (msg.w !== me.w) return;
+  sfxAt('boom', sp, sp.inv(G.camera()), p, sc, 1.6);
+  const d = sp.dist(p, G.centerOf(v, me.M, me.y)), f = Math.max(0, 1 - Math.max(0, d - v.dim.hitR) / (BARREL.splash * sc));
+  if (f > 0 && !me.dead) {
+    G.takeHit({ t: 'hit', by: msg.by, wep: 'barrel', dmg: Math.round(BARREL.dmg * f), bid: `${msg.bid}:${G.myId}` }, p, 0.3 + 0.5 * f);
+    G.knock(p, BARREL.knock * f);
+  }
+}
+
 export function onWeaponMsg(msg) {
-  if (msg.t === 'boom') onBoom(msg);
+  if (msg.t === 'barrel') onBarrel(msg);
+  else if (msg.t === 'boom') onBoom(msg);
   else if (msg.t === 'fire') onFire(msg);
 }
 
@@ -390,7 +424,7 @@ export function updateWeapons(dt) {
   // walk bob: how fast the feet are moving along the floor (ignores portal jumps)
   const speed = lastPos && lastPos.w === me.w && dt > 0 ? sp.dist(lastPos.p, p) / sc / dt : 0;
   lastPos = { w: me.w, p };
-  const moving = speed > 0.3 && speed < 5 && me.y === 0 && !me.dead ? 1 : 0;
+  const moving = speed > 0.3 && speed < 5 && me.ground && !me.dead ? 1 : 0;
   walk += (moving - walk) * Math.min(1, dt * 8);
   bobPh += dt * 9.5 * walk;
   const k = Math.exp(-dt * 7);

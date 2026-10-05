@@ -322,12 +322,14 @@ export function tileAt(sp, tiling, pt) {
   return best;
 }
 
-// Can a player stand here? On a tile, not inside a tower or pillar.
-export function walkable(sp, tiling, pt, scale) {
+// Can a player whose feet are y above the floor stand here? On a tile, not
+// inside a tower or pillar, not walking into the side of a prop.
+export function walkable(sp, tiling, pt, scale, y = 0) {
   const i = tileAt(sp, tiling, pt);
   const t = tiling.tiles[i];
   if (t.tower && sp.dist(pos(t.M), pt) < 0.16 * scale) return false;
   for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), pt) < 0.07 * scale) return false;
+  if (tiling.propBuckets && propSpan(sp, tiling, pt, y, scale, i).block) return false;
   return insideTile(sp, tiling, t, pt);
 }
 
@@ -360,10 +362,97 @@ export const WALL_H = 0.55, TOWER_H = 1.86, TOWER_R = 0.12, PILLAR_R = 0.045;
 export function solidAt(sp, tiling, p, scale) {
   const h = sp.height(p);
   if (h < 0) return sp.K <= 0; // spherical: below the floor is open sky, no scenery
-  const f = sp.foot(p);
-  const t = tiling.tiles[tileAt(sp, tiling, f)];
+  const f = sp.foot(p), ti = tileAt(sp, tiling, f);
+  const t = tiling.tiles[ti];
   if (h < WALL_H * scale && !insideTile(sp, tiling, t, f)) return true;
   if (t.tower && h < TOWER_H * scale && sp.dist(pos(t.M), f) < TOWER_R * scale) return true;
   if (h < 0.5 * scale) for (const ci of t.cornerIdx) if (sp.dist(pos(tiling.corners[ci]), f) < PILLAR_R * scale) return true;
+  if (tiling.propBuckets && h < tiling.propTop) {
+    for (const P of tiling.propBuckets[ti]) {
+      if (P.dead) continue;
+      const q = sp.log(sp.apply(P.Minv, f)), x = q[0], z = q[2];
+      if (Math.hypot(x, z) > P.rad) continue;
+      for (const a of P.solid) if (h >= a.y0 && inPart(a, x, z, 0) && h <= topOf(a, z)) return true;
+    }
+  }
   return false;
+}
+
+// ---------------------------------------------------------------- props
+//
+// Props (crates, walls, platforms, ramps, bridges, barrels; see layout() in
+// shared.js) are built from parts modelled in the prop frame's Fermi
+// coordinates: x, z along the floor from the frame's origin, y straight up.
+// A part is a box {x0, x1, z0, z1, y0, ya, yb} whose top runs linearly from
+// ya at z0 to yb at z1 (a ramp when they differ), or an upright cylinder
+// {r, cx, cz, y0, ya = yb}. Since the frame is an isometry of the floor, local
+// y is the true height above the floor, so a flat top is the equidistant
+// surface at that height and "standable height" is just y.
+// Movement sees the player as an upright column PROP_R wide and PLAYER_TALL high.
+export const STEP_UP = 18 / 165, PLAYER_TALL = 0.32, PROP_R = 0.07; // player units
+
+function inPart(a, x, z, e) {
+  if (a.r) return Math.hypot(x - a.cx, z - a.cz) < a.r + e;
+  return x > a.x0 - e && x < a.x1 + e && z > a.z0 - e && z < a.z1 + e;
+}
+const topOf = (a, z) => (a.ya === a.yb ? a.ya : a.ya + (a.yb - a.ya) * Math.max(0, Math.min(1, (z - a.z0) / (a.z1 - a.z0))));
+
+// Compile props for collision: inverse frames, parts in curvature units (solid), a
+// bounding radius, and per-tile buckets (every prop that could touch a point
+// whose nearest tile centre is that tile's).
+export function attachProps(sp, tiling, props, scale) {
+  let top = 0;
+  for (const P of props) {
+    P.Minv = sp.inv(P.M);
+    P.solid = P.parts.map((a) => Object.fromEntries(Object.entries(a).map(([k, v]) => [k, v * scale])));
+    P.rad = Math.max(...P.solid.map((a) => (a.r ? Math.hypot(a.cx, a.cz) + a.r : Math.max(Math.hypot(a.x0, a.z0), Math.hypot(a.x0, a.z1), Math.hypot(a.x1, a.z0), Math.hypot(a.x1, a.z1)))));
+    top = Math.max(top, ...P.solid.map((a) => Math.max(a.ya, a.yb)));
+  }
+  const reach = tiling.r + (PROP_R + 0.05) * scale;
+  tiling.propBuckets = tiling.tiles.map((t) => props.filter((P) => sp.dist(pos(t.M), pos(P.M)) < reach + P.rad));
+  tiling.propTop = top + 1e-6;
+}
+
+// What the props do to a player whose feet are y above floor point pt:
+//   g     the highest standable top at most a step above y (else the floor, 0)
+//   ceil  the lowest underside entirely above the head
+//   block something between a step above the feet and the head (a wall to walk into)
+export function propSpan(sp, tiling, pt, y, scale, ti = tileAt(sp, tiling, pt)) {
+  const out = { g: 0, ceil: Infinity, block: false };
+  const list = tiling.propBuckets?.[ti];
+  if (!list) return out;
+  const e = PROP_R * scale, step = y + STEP_UP * scale, head = y + PLAYER_TALL * scale;
+  for (const P of list) {
+    if (P.dead) continue;
+    const q = sp.log(sp.apply(P.Minv, pt)), x = q[0], z = q[2];
+    if (Math.hypot(x, z) > P.rad + e) continue;
+    for (const a of P.solid) {
+      if (!inPart(a, x, z, e)) continue;
+      const top = topOf(a, z);
+      if (top <= step) { if (top > out.g) out.g = top; }
+      else if (a.y0 < head) out.block = true;
+      else if (a.y0 < out.ceil) out.ceil = a.y0;
+    }
+  }
+  return out;
+}
+
+// The highest standable surface under floor point pt reachable from height
+// curY (floor 0, crate and platform tops, a ramp's slope, bridge decks).
+export const groundHeight = (sp, tiling, pt, curY, scale) => propSpan(sp, tiling, pt, curY, scale).g;
+
+// The prop of kind `kind` (alive) whose solid is nearest world point p, within tol (curvature units).
+export function propNear(sp, tiling, p, tol, kind) {
+  const f = sp.foot(p), h = sp.height(p), list = tiling.propBuckets?.[tileAt(sp, tiling, f)] || [];
+  let best = null, bd = tol;
+  for (const P of list) {
+    if (P.dead || (kind && P.kind !== kind)) continue;
+    const q = sp.log(sp.apply(P.Minv, f)), x = q[0], z = q[2];
+    for (const a of P.solid) {
+      const dx = a.r ? Math.max(0, Math.hypot(x - a.cx, z - a.cz) - a.r) : Math.hypot(Math.max(0, a.x0 - x, x - a.x1), Math.max(0, a.z0 - z, z - a.z1));
+      const d = Math.hypot(dx, Math.max(0, a.y0 - h, h - topOf(a, z)));
+      if (d < bd) { bd = d; best = P; }
+    }
+  }
+  return best;
 }
