@@ -9,7 +9,7 @@ const KEY = 'hypo-settings';
 
 const SLIDERS = [
   { k: 'sens', label: 'mouse sensitivity', min: 0.2, max: 3, step: 0.05, fmt: (v) => `${v.toFixed(2)}×` },
-  { k: 'fov', label: 'field of view', min: 60, max: 110, step: 1, fmt: (v) => `${v}°` },
+  { k: 'fov', label: 'field of view', min: 60, max: 120, step: 1, fmt: (v) => `${v}°` },
   { k: 'vol', label: 'master volume', min: 0, max: 1, step: 0.05, fmt: (v) => `${Math.round(v * 100)}%` },
 ];
 

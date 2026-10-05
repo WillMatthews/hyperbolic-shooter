@@ -40,6 +40,7 @@
   #shield { inset: 0; opacity: 0; box-shadow: inset 0 0 90px 10px rgba(110, 220, 255, 0.55); background: rgba(110, 220, 255, 0.05); }
   @media (max-width: 1100px) { #stats { bottom: 64px; } }
   #flash { inset: 0; background: radial-gradient(transparent 40%, #ff2a2a); opacity: 0; transition: opacity 0.3s; }
+  #speedo { left: 50%; top: calc(50% + 34px); transform: translateX(-50%); font-size: 13px; color: var(--ink); opacity: 0.85; display: none; }
   #status { bottom: 18px; right: 16px; font-size: 12px; color: var(--dim); }
   #scores { left: 50%; top: 14%; transform: translateX(-50%); background: rgba(16, 9, 26, 0.86); border: 1px solid #fff2; padding: 14px 18px; border-radius: 10px; display: none; min-width: min(420px, calc(100vw - 32px)); }
   #scores table { width: 100%; border-collapse: collapse; }
@@ -104,6 +105,7 @@
 <div class="hud" id="shield"></div>
 <div class="hud" id="death"><div id="death-title"></div><div id="death-sub"></div><div id="death-count"></div></div>
 <div class="hud" id="weapons"></div>
+<div class="hud" id="speedo"></div>
 <div class="hud" id="status">offline</div>
 <div class="hud" id="scores"></div>
 <div class="hud" id="flash"></div>
@@ -122,8 +124,8 @@
     </div>
     <div class="worlds" id="worlds"></div>
     <div id="keys">
-      <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump &nbsp; <kbd>1–4</kbd> <kbd>wheel</kbd> weapon &nbsp; <kbd>Q</kbd> last weapon &nbsp;
-      <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>Esc</kbd> this menu<br>
+      <kbd>WASD</kbd> move &nbsp; <kbd>mouse</kbd> look &nbsp; <kbd>click</kbd> fire &nbsp; <kbd>space</kbd> jump (hold to bunny-hop) &nbsp; <kbd>1–4</kbd> <kbd>wheel</kbd> weapon &nbsp; <kbd>Q</kbd> last weapon &nbsp;
+      <kbd>←→</kbd> turn &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>`</kbd> speedometer &nbsp; <kbd>Esc</kbd> this menu<br>
       One match spans every world — walk through the glowing portals to change geometry. Share this page's URL with friends on your network to play together.
     </div>
     <div id="menu-error" style="color:#ff6b6b"></div>

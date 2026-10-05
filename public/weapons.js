@@ -394,7 +394,7 @@ export function drawWeapons() {
   if (me.dead) return;
   gl.clear(gl.DEPTH_BUFFER_BIT);
   beginPass(v, IDENT, 1);
-  const k = kick * kick, bx = Math.sin(bobPh) * 0.005 * walk, by = -Math.abs(Math.cos(bobPh)) * 0.006 * walk;
+  const k = kick * kick, bx = Math.sin(bobPh) * 0.0022 * walk, by = -Math.abs(Math.cos(bobPh)) * 0.0025 * walk;
   const x = HOLD.x + bx - swayX * 0.008, y = HOLD.y + by + swayY * 0.006 - 0.1 * swapT / SWITCH_T, z = HOLD.z + 0.028 * k;
   const O = mul(mul(mul(mul(sp.trans(0, x * sc), sp.trans(1, y * sc)), sp.trans(2, z * sc)),
     sp.rot(0, 2, HOLD.yaw + swayX * 0.06 + bx * 2)), sp.rot(1, 2, 0.16 * k - swayY * 0.05));

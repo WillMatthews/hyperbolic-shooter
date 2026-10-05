@@ -88,6 +88,19 @@ export class WorldView {
     orb.box(-cw, cw, -cl, cl, -cw, cw, WHITE, 1, { unlit: true });
     orb.box(-cw, cw, -cw, cw, -cl, cl, WHITE, 1, { unlit: true });
 
+    // jump pad: a glowing ring with a chevron pointing along the launch (-z)
+    const pad = new Builder(sp, sc), N = 24, r0 = 0.11, r1 = 0.15, y = 0.008;
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * 2 * Math.PI, b = ((i + 1) / N) * 2 * Math.PI;
+      const P = (r, t) => [r * Math.cos(t), y, r * Math.sin(t)];
+      pad.flatTri(P(r0, a), P(r1, a), P(r1, b), WHITE, [0, 0, 0], 1, { unlit: true });
+      pad.flatTri(P(r0, a), P(r1, b), P(r0, b), WHITE, [0, 0, 0], 1, { unlit: true });
+    }
+    for (const dz of [0.02, -0.03]) {
+      pad.flatTri([-0.05, y, dz + 0.03], [0, y, dz - 0.02], [0, y, dz], WHITE, [0, 0, 0], 1, { unlit: true });
+      pad.flatTri([0.05, y, dz + 0.03], [0, y, dz], [0, y, dz - 0.02], WHITE, [0, 0, 0], 1, { unlit: true });
+    }
+
     const bullet = new Builder(sp, sc);
     bullet.box(-0.018, 0.018, -0.018, 0.018, -0.04, 0.04, WHITE, 1, { unlit: true });
 
@@ -117,7 +130,7 @@ export class WorldView {
 
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
-      avatar: avatar.mesh(), bullet: bullet.mesh(), orb: orb.mesh(),
+      avatar: avatar.mesh(), bullet: bullet.mesh(), orb: orb.mesh(), pad: pad.mesh(),
       arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),
     };
@@ -133,6 +146,8 @@ export class WorldView {
     }
     for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull });
     for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2 });
+    const g = 0.75 + 0.25 * Math.sin(performance.now() / 160);
+    for (const p of this.L.pads) draw(meshes.pad, p.M, [1, 0.55 * g + 0.3, 0.2 * g], { glow: 1, cull });
     this.drawPortals();
   }
 

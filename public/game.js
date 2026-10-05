@@ -8,6 +8,7 @@ import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, ann
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
 import { initSettings, refreshMenu } from './menu.js';
+import { pmove, applyKnock, speedQu } from './movement.js';
 
 const $ = (id) => document.getElementById(id);
 const WHITE = [1, 1, 1];
@@ -27,7 +28,7 @@ let sparks = [];                            // {w, B, age, life, v, rgb}
 let pickups = {};                           // world key → [available, …]
 let pickT = 0;                              // throttles pickup requests
 let ws = null, playing = false, wantPlay = false;
-const settings = { sens: 1, fov: 75, vol: 0.8 };
+const settings = { sens: 1, fov: 100, vol: 0.8 };
 const DEATH_T = 2.5, SPAWN_PROT = 1;
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
 let protT = 0;                              // spawn protection left
@@ -45,7 +46,7 @@ function enterWorld(key, M) {
 }
 
 function newPlayer(key) {
-  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'rifle', dead: false, deadT: 0 };
+  me = { w: key, M: null, pitch: 0, y: 0, vy: 0, vx: 0, vz: 0, hp: 100, score: 0, kills: 0, deaths: 0, fireT: 0, wep: 'rifle', dead: false, deadT: 0 };
   bullets = []; sparks = [];
   enterWorld(key);
 }
@@ -177,6 +178,7 @@ let firing = false;
 addEventListener('keydown', (e) => {
   if (e.code === 'Tab') e.preventDefault();
   if (document.activeElement?.tagName === 'INPUT') return;
+  if (e.code === 'Backquote' && !e.repeat) hud.toggleSpeedo();
   keys.add(e.code);
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
@@ -252,30 +254,24 @@ function approach(sp, obj, rate, scale) {
   sp.planeFix(obj.M);
 }
 
+// Input → movement.js (Q3 pmove). Runs without input while the menu is up so
+// you still fall and slide to a stop.
 function move(dt) {
-  const sp = view.sp, d = view.dim, from = pos(me.M);
-  const fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-  const side = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
-  const turn = (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0);
+  const sp = view.sp, on = (k) => playing && keys.has(k);
+  const turn = (on('ArrowRight') ? 1 : 0) - (on('ArrowLeft') ? 1 : 0);
   if (turn) me.M = mul(me.M, sp.rot(0, 2, turn * 2.2 * dt));
-  if (fwd || side) {
-    const step = (d.speed * dt) / Math.hypot(fwd, side);
-    const tryMove = (sx, sz) => {
-      const N = sp.planeFix(mul(mul(me.M, sp.trans(0, sx)), sp.trans(2, -sz)));
-      if (!walkable(sp, view.T, pos(N), view.W.scale) || blocked(view, pos(N))) return false;
-      me.M = N;
-      return true;
-    };
-    if (!tryMove(side * step, fwd * step)) tryMove(side * step, 0) || tryMove(0, fwd * step);
-    const h = hop(view, from, me.M);
-    if (h) {
-      me.y *= h.k; me.vy *= h.k;
-      enterWorld(h.dest, h.M);
-      announce(view);
-      sfx('portal');
-    }
+  const cmd = playing && {
+    fwd: (on('KeyW') || on('ArrowUp') ? 1 : 0) - (on('KeyS') || on('ArrowDown') ? 1 : 0),
+    side: (on('KeyD') ? 1 : 0) - (on('KeyA') ? 1 : 0),
+    jump: on('Space'),
+  };
+  const ev = pmove(view, me, dt, cmd || null);
+  if (ev.pad) sfx('pad');
+  if (ev.hop) {
+    enterWorld(ev.hop.dest, ev.hop.M);
+    announce(view);
+    sfx('portal');
   }
-  if (keys.has('Space') && me.y === 0) me.vy = d.jump;
 }
 
 function update(dt) {
@@ -285,9 +281,9 @@ function update(dt) {
     updateDeathCam(dt);
     hud.deathCountdown(me.deadT);
     if (me.deadT <= 0) respawn();
-  } else if (playing) {
+  } else {
     move(dt);
-    if (firing && me.fireT <= 0) fire();
+    if (playing && firing && me.fireT <= 0) fire();
   }
   protT = Math.max(0, protT - dt);
   hud.shield(protT > 0 ? 0.35 + 0.65 * protT / SPAWN_PROT : 0);
@@ -295,11 +291,6 @@ function update(dt) {
   updateWeapons(dt);
   const sp = view.sp, d = view.dim;
   sp.planeFix(me.M);
-  if (!me.dead) {
-    me.vy -= d.grav * dt;
-    me.y = Math.max(0, me.y + me.vy * dt);
-    if (me.y === 0) me.vy = Math.max(0, me.vy);
-  }
   feet(me.w === w0 && !me.dead ? sp.dist(p0, pos(me.M)) / view.W.scale : 0, me.y, me.vy);
 
   for (const r of remotes.values()) if (r.M) approach(getWorld(r.w).sp, r, dt * 12, getWorld(r.w).W.scale);
@@ -425,6 +416,7 @@ function drawMinimap() {
   minimapPortals(mm, view, toS);
   const dot = (pt, col, r) => { const s = toS(pt); if (!s) return; mm.fillStyle = col; mm.beginPath(); mm.arc(s[0], s[1], r, 0, 7); mm.fill(); };
   for (const s of view.L.pickups) if (pickups[me.w]?.[s.id]) dot(pos(s.M), '#5cff8a', 3.5);
+  for (const p of view.L.pads) dot(pos(p.M), '#ff9a30', 3);
   for (const r of remotes.values()) if (r.M && r.w === me.w && !r.dead) dot(pos(r.M), r.color, 4);
   mm.restore();
   mm.fillStyle = myColor;
@@ -458,6 +450,7 @@ let hudDt = 0; // sim time since the last HUD draw (advanced in update)
 function drawHUD(C) {
   drawMinimap();
   hud.drawStats(me, myName);
+  hud.speedo(speedQu(view, me));
   hud.drawOverlay(hudDt, me, view.sp, recoil(), me.dead);
   hudDt = 0;
 
@@ -521,6 +514,7 @@ else {
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
     remotes, net, camera, centerOf, flash, explode, takeHit, hitMark,
+    knock: (from, strength) => applyKnock(view, me, from, strength),
   });
   refreshMenu(start);
   const auto = new URLSearchParams(location.search).get('world');
@@ -530,4 +524,6 @@ else {
 
 // console debugging: hypo.me, hypo.view, …
 window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+  vel: () => ({ vx: me.vx, vz: me.vz, vy: me.vy, y: me.y, qu: speedQu(view, me) }),
+  knock: (from, strength) => applyKnock(view, me, from, strength),
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };
