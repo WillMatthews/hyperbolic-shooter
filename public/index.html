@@ -30,6 +30,8 @@
   #scores table { width: 100%; border-collapse: collapse; }
   #scores td, #scores th { padding: 3px 10px; text-align: left; }
   #scores th { color: var(--dim); font-weight: normal; border-bottom: 1px solid #fff3; }
+  #pflash { inset: 0; opacity: 0; }
+  #ptitle { left: 0; right: 0; top: 30%; text-align: center; font-size: 30px; letter-spacing: 0.18em; color: var(--gold); opacity: 0; }
   .tag { position: fixed; transform: translate(-50%, -100%); font-size: 12px; pointer-events: none; white-space: nowrap; text-shadow: 0 1px 2px #000; }
 
   #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px;
@@ -71,6 +73,8 @@
 <div class="hud" id="status">offline</div>
 <div class="hud" id="scores"></div>
 <div class="hud" id="flash"></div>
+<div class="hud" id="pflash"></div>
+<div class="hud" id="ptitle"></div>
 <div id="tags"></div>
 
 <div id="menu">

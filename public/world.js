@@ -2,10 +2,19 @@
 // One WorldView per geometry, built lazily and cached (portals need several).
 
 import { WORLDS, Space, ORIGIN, buildTiling, WALL_H, mul, pos } from './geom.js';
-import { layout, PLAYER, PICKUP } from './shared.js';
-import { Builder, draw } from './render.js';
+import { layout, PLAYER, PICKUP, PORTAL } from './shared.js';
+import { Builder, draw, R } from './render.js';
 
 const WHITE = [1, 1, 1];
+const STONE = [0.42, 0.38, 0.48];
+
+// A portal's signature colour: the destination's sky if it is bright enough,
+// else its first palette colour, normalised so the brightest channel is 1.
+export function portalGlow(W) {
+  const c = W.sky[0] * 0.3 + W.sky[1] * 0.59 + W.sky[2] * 0.11 > 0.4 ? W.sky : W.palette[0];
+  const m = Math.max(...c);
+  return c.map((x) => x / m);
+}
 
 export class WorldView {
   constructor(key) {
@@ -18,6 +27,7 @@ export class WorldView {
     // gameplay dimensions in this world's curvature units
     this.dim = Object.fromEntries(Object.entries(PLAYER).map(([k, v]) => [k, k === 'maxHp' ? v : v * sc]));
     this.meshes = this.buildMeshes();
+    for (const p of this.L.portals) { p.glow = portalGlow(WORLDS[p.dest]); p.film = p.glow.map((x) => x * 0.6); }
   }
 
   buildMeshes() {
@@ -92,6 +102,20 @@ export class WorldView {
     const bullet = new Builder(sp, sc);
     bullet.box(-0.018, 0.018, -0.018, 0.018, -0.04, 0.04, WHITE, 1, { unlit: true });
 
+    // portal arch (two posts + lintel), glowing inner rim, and the opening itself
+    const pw = PORTAL.w, ph = PORTAL.h, t = 0.06, dz = 0.05;
+    const arch = new Builder(sp, sc);
+    for (const s of [-1, 1]) arch.box(s * pw, s * (pw + t), 0, ph, -dz, dz, STONE, 4);
+    arch.box(-pw - t, pw + t, ph, ph + 0.07, -dz, dz, STONE, 4);
+    arch.box(-0.04, 0.04, ph + 0.07, ph + 0.11, -dz * 0.7, dz * 0.7, [1, 0.8, 0.35]);
+    const rim = new Builder(sp, sc), r = 0.016, rz = dz * 0.6;
+    for (const s of [-1, 1]) rim.box(s * (pw - r), s * pw, 0, ph, -rz, rz, WHITE, 3, { unlit: true });
+    rim.box(-pw, pw, ph - r, ph, -rz, rz, WHITE, 3, { unlit: true });
+    rim.box(-pw, pw, 0, 0.006, -rz, rz, WHITE, 3, { unlit: true });
+    const opening = new Builder(sp, sc), q = [[-pw, 0, 0], [pw, 0, 0], [pw, ph, 0], [-pw, ph, 0]];
+    opening.flatTri(q[0], q[1], q[2], WHITE, [0, 0, 1], 6, { unlit: true });
+    opening.flatTri(q[0], q[2], q[3], WHITE, [0, 0, 1], 6, { unlit: true });
+
     // world-space samples of every tile edge, for the minimap
     for (const t of T.tiles) {
       t.edges = [];
@@ -105,6 +129,7 @@ export class WorldView {
     return {
       tile: tile.mesh(), walls, pillar: pillar.mesh(), tower: tower.mesh(),
       avatar: avatar.mesh(), drone: drone.mesh(), bullet: bullet.mesh(), orb: orb.mesh(),
+      arch: arch.mesh(), rim: rim.mesh(), opening: opening.mesh(),
       towers: T.tiles.filter((t) => t.tower).map((t) => t.M),
     };
   }
@@ -119,6 +144,18 @@ export class WorldView {
     }
     for (const c of T.corners) draw(meshes.pillar, c, WHITE, { cull });
     for (const m of meshes.towers) draw(meshes.tower, m, WHITE, { cull: cull * 2 });
+    this.drawPortals();
+  }
+
+  // Arches always; a flat glowing film over the opening only where no real
+  // see-through view is drawn (inside portal views, and the long way round).
+  drawPortals() {
+    const { meshes } = this, cull = this.W.K <= 0 ? 1 : 0, film = R.clip || R.sign < 0;
+    for (const p of this.L.portals) {
+      draw(meshes.arch, p.P, WHITE, { cull });
+      draw(meshes.rim, p.P, p.glow, { glow: 1, cull });
+      if (film && p !== R.skip) draw(meshes.opening, p.P, p.film, { glow: 1, cull });
+    }
   }
 
   // bobbing, spinning health orbs at the pickup sites flagged available
