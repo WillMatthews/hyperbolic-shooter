@@ -8,6 +8,7 @@ import { hop, bulletHop, blocked, renderPortals, portalTags, minimapPortals, ann
 import { drawSky } from './sky.js';
 import * as hud from './hud.js';
 import { initSettings, refreshMenu } from './menu.js';
+import { createClock, sample, trim, lean, r6 } from './netcode.js';
 
 const $ = (id) => document.getElementById(id);
 const WHITE = [1, 1, 1];
@@ -32,6 +33,8 @@ const DEATH_T = 2.5, SPAWN_PROT = 1;
 let death = null;                           // death cam: {M, y, by, yaw, pitch}
 let protT = 0;                              // spawn protection left
 let localHitT = 0;                          // last local hit marker (dedupes the server's 'hc')
+const clock = createClock();                // server clock estimate; remotes render at clock.renderTime()
+let hurtT = 0;                              // throttles feedback for server-resolved damage
 
 
 function enterWorld(key, M) {
@@ -103,7 +106,12 @@ function connect() {
   ws.onclose = () => { $('status').textContent = 'disconnected — reload to rejoin'; };
   ws.onmessage = (e) => onMsg(JSON.parse(e.data));
 }
-const net = (msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+// hitscan claims carry the render time they were judged at, for lag compensation
+const net = (msg) => {
+  if (msg.t === 'fire' && msg.rt == null) msg.rt = Math.round(clock.renderTime());
+  return ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+};
+const geoOf = (w) => WORLDS[w] && { sp: getWorld(w).sp, sc: WORLDS[w].scale };
 
 function onMsg(msg) {
   switch (msg.t) {
@@ -111,21 +119,19 @@ function onMsg(msg) {
       myId = msg.id; myColor = msg.color;
       break;
     case 'snap': {
+      // spatial state goes into a per-player buffer, rendered interpolated (see interpolate())
+      clock.onSnap(msg.ts);
       const seen = new Set();
       for (const p of msg.p) {
         if (p.id === myId) { me.hp = p.hp; me.score = p.score; me.kills = p.kills || 0; me.deaths = p.deaths; continue; }
         seen.add(p.id);
         let r = remotes.get(p.id);
-        if (!r) remotes.set(p.id, (r = { M: null, target: null }));
-        if (r.w !== p.w) { // changed world: snap, don't interpolate
-          if (r.w && r.M) hear('portal', r.w, pos(r.M), 0.8);
-          if (r.w && p.m) hear('portal', p.w, pos(p.m), 0.8);
-          r.M = null;
-        }
-        if (p.dead && !r.dead && r.M && r.w === p.w) explode(r.w, r.M, r.rgb);
-        Object.assign(r, { w: p.w, name: p.name, color: p.color, rgb: hexRGB(p.color), pitch: p.pitch, y: p.y, hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, dead: p.dead, wep: p.wep });
-        r.target = p.m ? Float64Array.from(p.m) : null;
-        if (!r.M && r.target) r.M = r.target.slice();
+        if (!r) remotes.set(p.id, (r = { buf: [], M: null, w: null, dead: false }));
+        Object.assign(r, { name: p.name, color: p.color, rgb: hexRGB(p.color), hp: p.hp, score: p.score, kills: p.kills || 0, deaths: p.deaths, bot: p.bot, wep: p.wep });
+        if (r.buf.length && r.buf.at(-1).ts >= msg.ts) r.buf.length = 0;
+        const g = geoOf(p.w);
+        r.buf.push({ ts: msg.ts, m: g && p.m ? g.sp.planeFix(Float64Array.from(p.m)) : null, y: +p.y || 0, pitch: +p.pitch || 0, w: p.w, dead: !!p.dead });
+        if (!r.w) interpolate(r, msg.ts);
       }
       for (const id of remotes.keys()) if (!seen.has(id)) remotes.delete(id);
       const had = pickups[me.w];
@@ -135,8 +141,9 @@ function onMsg(msg) {
     }
     case 'shot': {
       const r = remotes.get(msg.id);
+      const wep = msg.wep === 'rl' ? 'rocket' : msg.wep; // bot rockets (until the client has the arsenal)
       msg.frames.forEach((b, i) =>
-        bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep: msg.wep, rgb: r ? r.rgb : WHITE }));
+        bullets.push({ w: msg.w, B: Float64Array.from(b), age: 0, owner: msg.id, bid: `${msg.bid}.${i}`, wep, rgb: r ? r.rgb : WHITE }));
       if (msg.frames.length) hear(WEAPONS[msg.wep] ? msg.wep : 'shot', msg.w, pos(msg.frames[0]), 0.8);
       break;
     }
@@ -150,6 +157,19 @@ function onMsg(msg) {
     case 'died':
       die(msg);
       break;
+    case 'pong':
+      clock.onPong(msg.c, msg.ts);
+      break;
+    case 'hurt': {
+      // damage the server resolved (bot hitscan, lag-compensated claims): feedback only, hp comes in the snapshot
+      if (me.dead) break;
+      const now = performance.now();
+      if (now - hurtT > 150) { hurtT = now; flash(Math.min(0.8, 0.25 + msg.dmg / 80)); sfx('hurt'); }
+      const r = remotes.get(msg.by);
+      const src = r?.M && r.w === me.w && !r.dead ? centerOf(view, r.M, r.y) : msg.w === me.w && msg.p;
+      if (src) hud.hurtFrom(me.w, src);
+      break;
+    }
     case 'hc':
       // the server confirms a hit; local npc hits already showed one
       if (msg.kill || performance.now() - localHitT > 250) hitMark(!!msg.kill);
@@ -244,12 +264,18 @@ function explode(w, M, rgb, n = 18) {
   }
 }
 
-function approach(sp, obj, rate, scale) {
-  if (!obj.target) return;
-  if (sp.dist(pos(obj.M), pos(obj.target)) > 1.5 * scale) { obj.M = obj.target.slice(); return; }
-  const a = Math.min(1, rate);
-  for (let i = 0; i < 16; i++) obj.M[i] += (obj.target[i] - obj.M[i]) * a;
-  sp.planeFix(obj.M);
+// Show remote r as it was at server time t: geodesic interpolation between
+// the bracketing snapshots, snapping across portals and respawns.
+function interpolate(r, t) {
+  trim(r.buf, t, 1000);
+  const s = sample(r.buf, t, geoOf);
+  if (!s) return;
+  if (s.w !== r.w && r.w) { // changed world
+    if (r.M) hear('portal', r.w, pos(r.M), 0.8);
+    if (s.M) hear('portal', s.w, pos(s.M), 0.8);
+  }
+  if (s.dead && !r.dead && r.M && r.w === s.w) explode(r.w, r.M, r.rgb);
+  Object.assign(r, s);
 }
 
 function move(dt) {
@@ -302,7 +328,9 @@ function update(dt) {
   }
   feet(me.w === w0 && !me.dead ? sp.dist(p0, pos(me.M)) / view.W.scale : 0, me.y, me.vy);
 
-  for (const r of remotes.values()) if (r.M) approach(getWorld(r.w).sp, r, dt * 12, getWorld(r.w).W.scale);
+  clock.tick(dt);
+  const rt = clock.renderTime();
+  for (const r of remotes.values()) interpolate(r, rt);
 
   const myC = centerOf(view, me.M, me.y);
   for (const b of bullets) {
@@ -340,13 +368,19 @@ function update(dt) {
   sparks = sparks.filter((s) => s.age < s.life);
 
   hudDt += dt;
-  netT -= dt;
-  if (netT <= 0) {
-    netT = 0.05;
-    net({ t: 's', m: Array.from(me.M), pitch: me.pitch, y: me.y, wep: me.wep, dead: me.dead });
-  }
+  sendState(dt);
 }
-let netT = 0;
+
+// State goes out every frame up to 60 Hz when it changed, and at 10 Hz regardless.
+let sendT = 0, lastSent = '', pingT = 0, pings = 0;
+function sendState(dt) {
+  if (!ws || ws.readyState !== 1) return;
+  sendT += dt;
+  const s = JSON.stringify({ t: 's', w: me.w, m: lean(me.M), pitch: r6(me.pitch), y: r6(me.y), wep: me.wep, dead: me.dead });
+  if (sendT >= 0.1 || (s !== lastSent && sendT >= 1 / 60 - 0.002)) { ws.send(s); lastSent = s; sendT = 0; }
+  // clock sync: a burst of pings at first, then one every 2 s
+  if ((pingT -= dt) <= 0) { pingT = pings++ < 6 ? 0.25 : 2; net({ t: 'ping', c: performance.now() }); }
+}
 
 // ---------------------------------------------------------------- draw
 
@@ -521,6 +555,7 @@ else {
     get me() { return me; }, get view() { return view; }, get myId() { return myId; }, get myColor() { return myColor; },
     get playing() { return playing; }, get bullets() { return bullets; }, get sparks() { return sparks; },
     remotes, net, camera, centerOf, flash, explode, takeHit, hitMark,
+    serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(),
   });
   refreshMenu(start);
   const auto = new URLSearchParams(location.search).get('world');
@@ -529,5 +564,5 @@ else {
 }
 
 // console debugging: hypo.me, hypo.view, …
-window.hypo = { get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
+window.hypo = { clock, serverNow: () => clock.serverNow(), renderTime: () => clock.renderTime(), get me() { return me; }, get view() { return view; }, get bullets() { return bullets; }, get pickups() { return pickups; }, get myId() { return myId; }, remotes, keys, net, onMsg, settings, enterWorld, getWorld, mul, pos, fire, selectWeapon,
   step(dt = 1 / 60, n = 1) { for (let i = 0; i < n; i++) update(dt); render(); } };
