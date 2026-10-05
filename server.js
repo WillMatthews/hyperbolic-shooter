@@ -301,16 +301,23 @@ wss.on('connection', (ws) => {
         if (msg.wep !== 'rl' || !me.has.rl || !(me.ammo.rl >= 1)) { me.invDirty = true; break; }
         if (isWorld(msg.w) && Array.isArray(msg.frames) && msg.frames.length === 1 && msg.frames.every(validM)) {
           me.ammo.rl--;
+          // remember it: a 'boom' is only accepted for a rocket this player actually fired
+          (me.rockets ||= new Map()).set(str(msg.bid, 40), Date.now());
+          for (const [k, t] of me.rockets) if (Date.now() - t > 30000) me.rockets.delete(k);
           broadcast({ t: 'shot', id: me.id, w: msg.w, wep: 'rl', frames: msg.frames.map(lean), bid: str(msg.bid, 40) }, me.id);
         }
         break;
-      case 'boom':
+      case 'boom': {
+        const base = str(msg.bid, 40).replace(/\.\d+$/, ''), fired = me.rockets?.get(base);
+        if (!fired || Date.now() - fired > (ARSENAL.rl.life + 2) * 1000) break;
+        me.rockets.delete(base);
         if (isWorld(msg.w) && Array.isArray(msg.p) && msg.p.length === 4 && msg.p.every(Number.isFinite)) {
           if (booms.size > 2000) booms.clear();
           booms.set(str(msg.bid, 40), { far: +msg.far || 0, ported: msg.ported === true, K: worlds[msg.w].world.K });
           broadcast({ t: 'boom', id: me.id, w: msg.w, p: msg.p, bid: str(msg.bid, 40), wep: 'rl' }, me.id);
         }
         break;
+      }
       case 'hit': onHit(me, msg); break;
       case 'npc': onNpcHit(me, msg); break;
       case 'pickup': {
