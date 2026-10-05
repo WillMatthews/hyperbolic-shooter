@@ -261,7 +261,7 @@ const barrels = createBarrels({ worlds, players, broadcast, damage });
 const pickups = createPickups(worlds);
 const bots = createBots({
   worlds, players, broadcast, damage, hurt, feed, pickups, barrels, newId: () => nextId++, colors: COLORS,
-  count: (w) => match.botCount(w), live: () => match.live(), kit: () => kitFor(match.settings),
+  count: (n) => match.botCount(n), live: () => match.live(), kit: () => kitFor(match.settings),
 });
 
 // A client enters the match in world w (frozen until `until`, the countdown's end),
