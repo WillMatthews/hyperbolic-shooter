@@ -350,6 +350,11 @@ setInterval(() => {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/metrics') {
+    // Arcade metrics contract v1: connected human players (bots aren't in `clients`)
+    res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' });
+    return void res.end(`# HELP arcade_players Connected human players currently using the application.\n# TYPE arcade_players gauge\narcade_players ${clients.size}\n`);
+  }
   if (url.pathname === '/rooms') {
     res.writeHead(200, { 'content-type': 'application/json' });
     // per world: human count, and who is there (for the menu's live preview)
@@ -477,6 +482,9 @@ wss.on('connection', (ws) => {
     sysChat(`${me.name} left`);
   });
 });
+
+// no persistent state: just close cleanly when asked to stop
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { for (const ws of wss.clients) ws.terminate(); server.close(); process.exit(0); });
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`hypo listening on http://localhost:${PORT}`);
